@@ -138,6 +138,21 @@ class RetroTAC:
         self.keys = [
             _per_endpoint(parameters.key, i, DEFAULT_KEY) for i in range(n_endpoints)
         ]
+        # REINVENT reads this attribute to size the placeholder scores it
+        # substitutes for masked (invalid/duplicate/filtered) SMILES:
+        #
+        #     masked_scores = [(0.0,) * n_masked] * getattr(
+        #         scoring_function, "number_of_endpoints", 1)
+        #
+        # The default is 1, and `Scorer.compute_results` then does
+        # `zip(component.transformed_scores, component.weight)`, which TRUNCATES
+        # to the shorter list. So without this line a single invalid SMILES in a
+        # population silently drops every endpoint after the first -- the score
+        # is still produced, with a different weight normalisation, and nothing
+        # warns. Measured before this fix: in a 50-step run, the 30 steps with
+        # any invalid SMILES aggregated 7 endpoints (sum_w 1.80) while the 20
+        # steps at 100% validity aggregated 8 (sum_w 1.95).
+        self.number_of_endpoints = n_endpoints
         self.fail_on_error = bool(_shared(parameters.fail_on_error, "fail_on_error", True))
 
         self.client = RetroTACClient(

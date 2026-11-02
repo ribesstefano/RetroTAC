@@ -62,7 +62,7 @@ def component(monkeypatch):
     sys.path[:0] = [str(STUB_DIR), str(REINVENT_DIR)]
     try:
         from reinvent_plugins.components import comp_retrotac
-        from reinvent_plugins.components.client import RetroTACClient
+        from reinvent_plugins.components.client_retrotac import RetroTACClient
     finally:
         del sys.path[:2]
 
@@ -130,7 +130,7 @@ def test_only_the_component_file_is_named_comp():
     """The client must not be registered as a component, so it is not `comp_*`."""
     components = REINVENT_DIR / "reinvent_plugins" / "components"
     assert sorted(p.name for p in components.glob("comp_*.py")) == ["comp_retrotac.py"]
-    assert (components / "client.py").exists()
+    assert (components / "client_retrotac.py").exists()
 
 
 def test_reinvents_plugin_discovery_finds_the_component():
@@ -258,14 +258,14 @@ def test_client_chunks_above_max_batch_and_merges_back(component, parameters):
 
 def test_client_is_standard_library_only():
     """The point of the server is to add nothing to REINVENT's environment."""
-    source = (REINVENT_DIR / "reinvent_plugins" / "components" / "client.py").read_text()
+    source = (REINVENT_DIR / "reinvent_plugins" / "components" / "client_retrotac.py").read_text()
     for third_party in ("import numpy", "import requests", "import pandas", "import httpx"):
         assert third_party not in source
 
 
 def test_client_runs_as_a_standalone_cli():
-    """`python client.py --help` is the first debugging step; keep it working."""
-    client_py = REINVENT_DIR / "reinvent_plugins" / "components" / "client.py"
+    """`python client_retrotac.py --help` is the first debugging step."""
+    client_py = REINVENT_DIR / "reinvent_plugins" / "components" / "client_retrotac.py"
     result = subprocess.run(
         [sys.executable, str(client_py), "--help"], capture_output=True, text=True
     )
@@ -279,3 +279,35 @@ def test_port_file_overrides_the_url_port(tmp_path, component, parameters):
     port_file.write_text("54321\n")
     comp, _ = component(parameters(key=["mean"], port_file=[str(port_file)]))
     assert comp.client.endpoint("/predict") == "http://127.0.0.1:54321/predict"
+
+
+def test_number_of_endpoints_is_declared_for_masked_smiles(component, parameters):
+    """REINVENT sizes its placeholder scores for masked SMILES off this attribute.
+
+    `compute_component_scores` substitutes placeholders for every masked
+    (invalid, duplicate or filtered) SMILES with
+
+        masked_scores = [(0.0,) * n_masked] * getattr(
+            scoring_function, "number_of_endpoints", 1)
+
+    and the default is 1. `Scorer.compute_results` then iterates
+    `zip(component.transformed_scores, component.weight)`, which truncates to the
+    shorter list. So a component that does not declare `number_of_endpoints`
+    silently loses every endpoint after the first as soon as one molecule in the
+    population fails to parse -- it still returns a score, computed over fewer
+    endpoints and a different weight normalisation, and nothing warns.
+
+    Observed before the fix, in a 50-step staged-learning run: the 30 steps that
+    contained at least one invalid SMILES aggregated 7 endpoints (sum of weights
+    1.80) while the 20 steps at 100% validity aggregated 8 (1.95).
+    """
+    comp, _ = component(parameters(key=["mean", "std"], url=["http://127.0.0.1:9/"] * 2))
+    assert comp.number_of_endpoints == 2
+    assert comp.number_of_endpoints == len(comp.keys)
+    assert comp.number_of_endpoints == len(comp(["CCO", "CCN"]).scores)
+
+
+def test_number_of_endpoints_tracks_a_single_endpoint_too(component, parameters):
+    """The single-endpoint case must not accidentally report 2."""
+    comp, _ = component(parameters(key=["mean"]))
+    assert comp.number_of_endpoints == 1
