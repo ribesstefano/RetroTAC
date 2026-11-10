@@ -242,7 +242,7 @@ sbatch slurm/evaluate.sh
 
 # OR:
 
-srun -A berzelius-2026-62 -p berzelius --gpus=1 --time=00:30:00 --pty \
+srun -A berzelius-2026-299 -p berzelius --gpus=1 --time=00:30:00 --pty \
   apptainer exec --nv $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
   python scripts/models/evaluation.py \
     --models xgb_20260828_182305 mlp_20260828_182305 gnn_20260828_182305 \
@@ -310,11 +310,12 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
 
 ### Compare to DeepPSA
 
-Drop the molecules that appear in DeepPSA's own training data from our held-out set, so neither model is scored on data it has seen. Writes the shared evaluation set to `data/deeppsa/shared_test_set/`.
+Drop the molecules that appear in DeepPSA's own training data from our held-out set, so neither model is scored on data it has seen. Also drop the molecules spent on Caruana selection (`--caruana-selection`), which RetroTAC's ensemble saw while its weights were fitted. Writes the shared evaluation set to `data/deeppsa/shared_test_set/`.
 
 ```bash
 apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
-  python scripts/deeppsa/prepare_test_set.py
+  python scripts/deeppsa/prepare_test_set.py \
+    --caruana-selection outputs/results/results_20261109_162105/caruana_selection_smiles.csv
 ```
 
 Run DeepPSA over that shared evaluation set, on CPU or GPU. Produces `data/deeppsa/deeppsa_preds.csv` with its `es`/`hs` softmax probabilities.
@@ -324,7 +325,7 @@ apptainer run --writable-tmpfs --app predict apptainer/deeppsa.sif \
     data/deeppsa/shared_test_set/shared_test_set.csv data/deeppsa/deeppsa_preds.csv
 
 # OR, with GPU support:
-srun -A berzelius-2026-62 -p berzelius --gpus=1 --time=00:30:00 --pty \
+srun -A berzelius-2026-299 -p berzelius --gpus=1 --time=00:30:00 --pty \
   apptainer run --nv --writable-tmpfs --app predict apptainer/deeppsa.sif \
     data/deeppsa/shared_test_set/shared_test_set.csv data/deeppsa/deeppsa_preds.csv
 ```
@@ -332,7 +333,17 @@ srun -A berzelius-2026-62 -p berzelius --gpus=1 --time=00:30:00 --pty \
 Score the same molecules with the pretrained RetroTAC ensemble. Produces `data/deeppsa/retrotac_preds.csv`, the input CSV with a `prediction` column appended.
 
 ```bash
-srun -A berzelius-2026-62 -p berzelius --gpus=1 --time=00:30:00 --pty \
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
+  python retrotac/cli.py \
+    --input data/deeppsa/shared_test_set/shared_test_set.csv \
+    --output data/deeppsa/retrotac_preds.csv \
+    --smiles-col smiles \
+    --batch-size 256 \
+    --device cpu \
+    --verbose
+
+# Or with GPU support
+srun -A berzelius-2026-299 -p berzelius --gpus=1 --time=00:30:00 --pty \
 apptainer exec --nv $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
   python retrotac/cli.py \
     --input data/deeppsa/shared_test_set/shared_test_set.csv \
@@ -356,15 +367,14 @@ synthesizability/RetroTAC prediction at `--threshold` (T, default 0.7).
 
 We expect a low correlation between true synthesizability and DeepPSA's `es`, and therefore a low correlation between RetroTAC's predictions and `es` as well.
 
-Correlate the three, excluding the molecules spent on Caruana selection. Writes the correlation matrix, its plot, and a JSON summary into `outputs/deeppsa/`.
+Correlate the three. The Caruana-selection molecules are already absent from the shared test set (see above), so nothing is filtered here. Writes the correlation matrix, its plot, and a JSON summary into `outputs/deeppsa/`.
 
 ```bash
 apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
   python scripts/deeppsa/compare_deeppsa_retrotac.py \
     --deeppsa-preds data/deeppsa/deeppsa_preds.csv \
     --retrotac-preds data/deeppsa/retrotac_preds.csv \
-    --shared-test-set data/deeppsa/shared_test_set/shared_test_set.csv \
-    --caruana-selection outputs/results/results_20260828_182305/caruana_selection_smiles.csv
+    --shared-test-set data/deeppsa/shared_test_set/shared_test_set.csv
 ```
 
 ## Negative Data
@@ -451,6 +461,24 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/scoring.sif \
       --method maxmin \
       --n-mols 20 \
       --output figures/routes_confident_low_preds_maxmin.png
+```
+
+## Virtual Screening
+
+```bash
+for method in retrotac deeppsa rascore fsscore; do
+  echo "Screening with $method"
+  bash scripts/screening/run_screening.sh $method \
+      --input outputs/negative_data/synthetic_standardized.csv \
+      --smiles-col "PROTAC SMILES" --top-n 100 --output-dir outputs/screening
+done
+
+# SLURM jobs
+for method in retrotac deeppsa rascore fsscore; do
+  echo "Screening with $method"
+  INPUT=outputs/negative_data/synthetic_standardized.csv SMILES_COL="PROTAC SMILES" OUTPUT_DIR=outputs/screening TOP_N=100 CHUNK_SIZE=5000 \
+      sbatch --time=0-01:00:00 -J $method slurm/screen_candidates.sh $method
+done
 ```
 
 ## Plotting

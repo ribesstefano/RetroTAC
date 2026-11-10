@@ -26,12 +26,10 @@ Two correlations are always reported, both against `es`:
   1. true `synthesizability` (shared_test_set.csv) vs. DeepPSA `es`
   2. RetroTAC's `prediction` (retrotac_preds.csv) vs. DeepPSA `es`
 
-Optionally, pass `--caruana-selection` pointing at `caruana_selection_smiles.csv`
-(written by `scripts/models/evaluation.py`'s `run_ensemble_strategies`) to exclude,
-before any correlation is computed, the rows of `--shared-test-set` that were used
-to fit the Caruana ensemble weights -- those rows were "seen" during weight
-fitting, so leaving them in would inflate the correlations reported for
-RetroTAC's ensemble predictions.
+Rows that were used to fit the Caruana ensemble weights are "seen" by RetroTAC's
+ensemble and would inflate its correlations. This script does not filter them:
+build `--shared-test-set` with `prepare_test_set.py --caruana-selection ...`,
+which removes them up front, and every correlation here inherits that.
 
 Optionally, pass `--mol-scores` pointing at any external per-molecule scores
 CSV (e.g. `data/deeppsa/routes_mol_heavy_scored.csv`, produced by
@@ -67,7 +65,6 @@ Usage
         --deeppsa-preds data/deeppsa/deeppsa_preds.csv \\
         --shared-test-set data/deeppsa/shared_test_set/shared_test_set.csv \\
         --retrotac-preds data/deeppsa/retrotac_preds.csv \\
-        --caruana-selection outputs/results/results_20260828_182305/caruana_selection_smiles.csv \\
         --mol-scores data/deeppsa/routes_mol_heavy_scored.csv \\
         --output-dir outputs/deeppsa
 """
@@ -135,32 +132,6 @@ def _correlations(x_raw: np.ndarray, y_raw: np.ndarray, x_bin: np.ndarray, y_bin
     if x_bin.size >= 2 and np.ptp(x_bin) != 0 and np.ptp(y_bin) != 0:
         result["kendall_tau"] = float(kendalltau(x_bin, y_bin)[0])
     return result
-
-
-def _exclude_caruana_selection(
-    shared_test_set: pd.DataFrame, caruana_selection_path: Path, smiles_col: str,
-) -> pd.DataFrame:
-    """Drop rows of `shared_test_set` whose SMILES appear in the Caruana selection CSV.
-
-    Args:
-        shared_test_set: Ground-truth frame to filter; must have `smiles_col`.
-        caruana_selection_path: `caruana_selection_smiles.csv` written by
-            `scripts/models/evaluation.py`'s `run_ensemble_strategies` -- always
-            has a `smiles` column (that CSV's schema is fixed by its writer,
-            independent of `smiles_col`).
-        smiles_col: SMILES column name in `shared_test_set`.
-
-    Returns:
-        `shared_test_set` with selection-set rows removed.
-    """
-    selection_smiles = set(pd.read_csv(caruana_selection_path)["smiles"])
-    n_before = len(shared_test_set)
-    filtered = shared_test_set[~shared_test_set[smiles_col].isin(selection_smiles)]
-    logger.info(
-        "Caruana selection filter: excluded %d/%d shared-test-set rows present in %s; %d rows remain",
-        n_before - len(filtered), n_before, caruana_selection_path, len(filtered),
-    )
-    return filtered
 
 
 def _merge_on_smiles(left: pd.DataFrame, right: pd.DataFrame, right_name: str, smiles_col: str) -> pd.DataFrame:
@@ -301,7 +272,6 @@ def compare_deeppsa_retrotac(
     target_col: str = "synthesizability",
     prediction_col: str = "prediction",
     threshold: float = 0.7,
-    caruana_selection_path: Optional[Path] = None,
     mol_scores_path: Optional[Path] = None,
     mol_score_cols: Optional[List[str]] = None,
     corr_method: str = "spearman",
@@ -332,12 +302,6 @@ def compare_deeppsa_retrotac(
             (1 if > T else 0), while DeepPSA `es` is always thresholded at a
             fixed 0.5 regardless of T (see module docstring). Pearson/Spearman
             are unaffected and always use raw values.
-        caruana_selection_path: Optional `caruana_selection_smiles.csv` (see
-            module docstring). When given, rows of `shared_test_set_path`
-            whose SMILES appear there are dropped before any merge/
-            correlation, so they affect every reported correlation (the two
-            base ones and, if `mol_scores_path` is also given, the extended
-            matrix).
         mol_scores_path: Optional external per-molecule scores CSV. When
             given, triggers the extended SMILES-aligned correlation-matrix
             analysis (see `_molecular_scores_analysis`).
@@ -353,9 +317,8 @@ def compare_deeppsa_retrotac(
     Returns:
         `{"true_vs_deeppsa": {...}, "retrotac_vs_deeppsa": {...}}`, each an
         inner dict of `pearson_r`/`spearman_rho`/`kendall_tau`/`n_samples`,
-        plus `"n_excluded_caruana_selection"` (only when `caruana_selection_path`
-        is given) and `"molecular_scores": {...}` (see
-        `_molecular_scores_analysis`) when `mol_scores_path` is given.
+        plus `"molecular_scores": {...}` (see `_molecular_scores_analysis`)
+        when `mol_scores_path` is given.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     log_path = _add_file_handler(output_dir)
@@ -363,12 +326,6 @@ def compare_deeppsa_retrotac(
     deeppsa = pd.read_csv(deeppsa_preds_path)
     shared_test_set = pd.read_csv(shared_test_set_path)
     retrotac = pd.read_csv(retrotac_preds_path)
-
-    n_excluded_caruana_selection = None
-    if caruana_selection_path is not None:
-        n_before = len(shared_test_set)
-        shared_test_set = _exclude_caruana_selection(shared_test_set, caruana_selection_path, smiles_col)
-        n_excluded_caruana_selection = n_before - len(shared_test_set)
 
     # `es` already uses RetroTAC's higher-means-easier convention (see module
     # docstring), so it's copied as-is -- no inversion needed.
@@ -391,8 +348,6 @@ def compare_deeppsa_retrotac(
     corr_pred["n_samples"] = len(merged)
 
     results: Dict[str, Any] = {"true_vs_deeppsa": corr_true, "retrotac_vs_deeppsa": corr_pred}
-    if n_excluded_caruana_selection is not None:
-        results["n_excluded_caruana_selection"] = n_excluded_caruana_selection
 
     logger.info("true %s vs DeepPSA %s (n=%d): pearson_r=%.4f spearman_rho=%.4f kendall_tau=%.4f (es>0.5 vs %s>%.2f)",
                target_col, deeppsa_score_col, corr_true["n_samples"], corr_true["pearson_r"], corr_true["spearman_rho"],
@@ -432,11 +387,6 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--retrotac-preds", type=Path,
                     default=_PROJECT_ROOT / "data" / "deeppsa" / "retrotac_preds.csv",
                     help="RetroTAC ensemble predictions on the shared test set (default: %(default)s)")
-    ap.add_argument("--caruana-selection", type=Path, default=None,
-                    help="optional caruana_selection_smiles.csv (written by scripts/models/"
-                         "evaluation.py's run_ensemble_strategies); when given, --shared-test-set "
-                         "rows whose SMILES appear there are excluded before any correlation is "
-                         "computed (default: none)")
     ap.add_argument("--mol-scores", type=Path, default=None,
                     help="optional external per-molecule scores CSV (e.g. "
                          "data/deeppsa/routes_mol_heavy_scored.csv); when given, also aligns it by "
@@ -474,7 +424,6 @@ def main() -> None:
         args.deeppsa_preds, args.shared_test_set, args.retrotac_preds, args.output_dir,
         smiles_col=args.smiles_col, deeppsa_score_col=args.deeppsa_score_col,
         target_col=args.target_col, prediction_col=args.prediction_col, threshold=args.threshold,
-        caruana_selection_path=args.caruana_selection,
         mol_scores_path=args.mol_scores, mol_score_cols=mol_score_cols, corr_method=args.corr_method,
     )
 
