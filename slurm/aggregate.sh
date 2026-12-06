@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --account=Berzelius-2026-62
+#SBATCH --account=Berzelius-2026-299
 #SBATCH --partition=berzelius
 #SBATCH --gpus=1
 #SBATCH --time=1-00:00:00

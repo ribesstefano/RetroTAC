@@ -465,6 +465,19 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/scoring.sif \
 
 ## Virtual Screening
 
+Subsample the enumerated PROTAC library to 100K molecules:
+
+```bash
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
+  python scripts/screening/subsample_smiles.py \
+    --input outputs/negative_data/synthetic_standardized.csv \
+    --smiles-col "PROTAC SMILES" \
+    --output-dir outputs/screening \
+    --n 10000 --no-progress --seed 20261110
+```
+
+Run the screening methods over the subsample, writing the top-100 molecules per method into `outputs/screening/`. Each method's output is a CSV with the SMILES and its predicted synthesizability score.
+
 ```bash
 for method in retrotac deeppsa rascore fsscore; do
   echo "Screening with $method"
@@ -479,6 +492,93 @@ for method in retrotac deeppsa rascore fsscore; do
   INPUT=outputs/negative_data/synthetic_standardized.csv SMILES_COL="PROTAC SMILES" OUTPUT_DIR=outputs/screening TOP_N=100 CHUNK_SIZE=5000 \
       sbatch --time=0-01:00:00 -J $method slurm/screen_candidates.sh $method
 done
+
+# Random control: 100 distinct SMILES, uniform, from the same 10k pool
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
+    python scripts/screening/subsample_smiles.py \
+        --input outputs/screening/synthetic_standardized_sample10000.csv \
+        --smiles-col "PROTAC SMILES" \
+        --output outputs/screening/random_top100.csv \
+        --n 100
+```
+
+Aggregate the four screening sets plus the random control into a single CSV for plotting. Writes `outputs/screening/aggregated_screening_predictions.csv` with a `method` column.
+
+```bash
+# Aggregate all five sets (the four screens + the control)
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
+    python scripts/screening/aggregate_screening_predictions.py \
+        --input-dir outputs/screening --top-n 100 --smiles-col "PROTAC SMILES"
+```
+
+## ShallowTree Sensitivity Analysis
+
+Isolate 100 representative molecules from the enumerated PROTAC library to run ShallowTree on $N = 3$ different random seeds and with $M = 2$ different budgets, i.e., 30 (default) and 10 minutes.
+
+```bash
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
+    python scripts/shallowtree_sensitivity/isolate_candidates.py \
+        --input outputs/negative_data/predictions.csv \
+        --output-dir outputs/shallowtree_sensitivity \
+        --seed 42 --n-jobs 16
+```
+
+Run the analysis:
+
+```bash
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
+  python scripts/shallowtree_sensitivity/stratum_summary.py \
+      --input outputs/shallowtree_sensitivity/sensitivity_labels.csv \
+      --output-dir outputs/shallowtree_sensitivity
+
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
+  python scripts/shallowtree_sensitivity/stratum_summary.py \
+      --input outputs/shallowtree_sensitivity/sensitivity_labels.csv \
+      --search-results outputs/shallowtree_sensitivity/sensitivity.csv \
+      --output-dir outputs/shallowtree_sensitivity
+```
+
+## Planning Success Confounders
+
+```bash
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
+    python scripts/score_analysis/planning_success_confounders.py
+```
+
+## Train on E3-Split Folds
+
+By default, the scaffold column is set to `wh_smiles` (warhead scaffold). To train on E3-split folds instead, set `SCAFFOLD_COL="e3_smiles"` and rerun the training commands below.
+
+```bash
+# 5x5 CV training
+SCAFFOLD_COL="e3_smiles" CACHE_DIR=`pwd -LP`/outputs/feature_cache_routes_e3/ PREFIX=`date +%Y%m%d_%H%M%S`"_e3" sbatch slurm/train_cv_array_xgb.sh
+SCAFFOLD_COL="e3_smiles" CACHE_DIR=`pwd -LP`/outputs/feature_cache_routes_e3/ PREFIX=`date +%Y%m%d_%H%M%S`"_e3" sbatch slurm/train_cv_array_mlp.sh
+SCAFFOLD_COL="e3_smiles" CACHE_DIR=`pwd -LP`/outputs/feature_cache_routes_e3/ PREFIX=`date +%Y%m%d_%H%M%S`"_e3" sbatch slurm/train_cv_array_gnn.sh
+
+# Aggregate the 25 folds per backend into a single refit and metrics table
+MODEL=xgb PREFIX=20261113_172156_e3 \
+  CACHE_DIR="$(pwd -LP)/outputs/feature_cache_routes_e3/" \
+  sbatch slurm/aggregate.sh
+MODEL=mlp PREFIX=20261113_172156_e3 \
+  CACHE_DIR="$(pwd -LP)/outputs/feature_cache_routes_e3/" \
+  sbatch slurm/aggregate.sh
+
+MODEL=gnn PREFIX=20261113_172156_e3 \
+  CACHE_DIR="$(pwd -LP)/outputs/feature_cache_routes_e3/" \
+  sbatch slurm/aggregate.sh
+```
+
+Evaluate and run ensemble scoring on the E3-split folds.
+
+```bash
+apptainer exec --nv $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
+    python scripts/models/evaluation.py \
+    --models xgb_20261113_172156_e3 mlp_20261113_172156_e3 gnn_20261113_172156_e3 \
+    --config config/models_config_routes.yaml \
+    --output-root outputs \
+    --out results_20261113_172156_e3 \
+    --test-csv data/sets/routes_test.csv \
+    --ensemble
 ```
 
 ## Plotting

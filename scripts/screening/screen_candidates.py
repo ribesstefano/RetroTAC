@@ -19,6 +19,14 @@ Output (both named after the method, in `--output-dir`)
                             method, container, row/NaN/duplicate accounting,
                             score distribution over everything scored vs. over
                             the selected subset, and the cutoff score.
+    <method>_all_scores.csv only with `--save-all-scores`: the same columns for
+                            *every* scored molecule, not just the selected N,
+                            including rows whose score came back NaN. Written
+                            chunk by chunk as the screen runs, so it survives a
+                            job that dies before selection, and is what you want
+                            for score distributions or cross-method correlation
+                            rather than top-N overlap. No `screening_rank` --
+                            ranks are a property of the selection, not the pool.
 
 `screening_score` is the single column that defines the ranking. It is always
 oriented so that **higher = more synthesizable**, for every method, so ranking
@@ -408,7 +416,7 @@ def _iter_chunks(path: Path, smiles_col: str, chunk_size: int,
 
 def screen(input_path: Path, backend: Backend, smiles_col: str, top_n: int,
            chunk_size: int, max_rows: Optional[int], dedup: bool,
-           progress: bool) -> tuple[pd.DataFrame, Stats]:
+           progress: bool, all_scores_path: Optional[Path] = None) -> tuple[pd.DataFrame, Stats]:
     """Stream `input_path`, score every chunk, and keep the running top `top_n`.
 
     Args:
@@ -422,6 +430,11 @@ def screen(input_path: Path, backend: Backend, smiles_col: str, top_n: int,
             input. Keeps a set of every SMILES seen, so memory grows with the
             number of distinct molecules.
         progress: Print a per-chunk progress line to stderr.
+        all_scores_path: When given, append every scored chunk here (header
+            written with the first chunk, truncating any previous file), so the
+            full score distribution is kept and not just the selected rows.
+            Appended per chunk rather than accumulated in memory, so the pool
+            can stay larger than RAM and partial results survive a crash.
 
     Returns:
         `(selected, stats)` -- `selected` is the top-`top_n` rows, best first,
@@ -431,6 +444,7 @@ def screen(input_path: Path, backend: Backend, smiles_col: str, top_n: int,
     stats = Stats()
     seen: set = set()
     best: Optional[pd.DataFrame] = None
+    wrote_all_header = False
     t0 = time.time()
 
     for chunk in _iter_chunks(input_path, smiles_col, chunk_size, max_rows):
@@ -461,6 +475,16 @@ def screen(input_path: Path, backend: Backend, smiles_col: str, top_n: int,
 
         stats.rows_scored += len(scored)
         stats.scores.append(scored[SCREENING_COL].to_numpy(dtype=float))
+
+        if all_scores_path is not None:
+            # NaN-scored rows are kept here deliberately: which molecules a
+            # method could not score is part of the pool's description.
+            scored.to_csv(
+                all_scores_path, index=False,
+                mode="w" if not wrote_all_header else "a",
+                header=not wrote_all_header,
+            )
+            wrote_all_header = True
 
         usable = scored[scored[SCREENING_COL].notna()]
         stats.rows_nan_score += len(scored) - len(usable)
@@ -522,7 +546,7 @@ def _describe(values: np.ndarray) -> List[str]:
 
 def write_report(path: Path, args: argparse.Namespace, backend: Backend,
                  selected: pd.DataFrame, stats: Stats, csv_path: Path,
-                 elapsed: float) -> None:
+                 elapsed: float, all_scores_path: Optional[Path] = None) -> None:
     """Write the human-readable `<method>_report.txt` next to the CSV."""
     all_scores = stats.all_scores()
     lines: List[str] = []
@@ -591,6 +615,9 @@ def write_report(path: Path, args: argparse.Namespace, backend: Backend,
     add("Outputs")
     add("-------")
     add(f"  candidates CSV : {csv_path}")
+    if all_scores_path is not None:
+        add(f"  all scores CSV : {all_scores_path} (every scored molecule; no "
+            f"screening_rank{', and no fs_score_scaled -- it is selection-relative' if args.method == 'fsscore' else ''})")
     add(f"  this report    : {path}")
     add(f"  CSV columns    : {', '.join(selected.columns)}" if len(selected) else
         "  CSV columns    : (empty selection)")
@@ -619,6 +646,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                     help="rows read, and molecules scored per backend call, at a time")
     ap.add_argument("--max-rows", type=int, default=None,
                     help="stop after this many input rows (smoke tests); default: all")
+    ap.add_argument("--save-all-scores", action="store_true",
+                    help="also write <method>_all_scores.csv: every scored molecule "
+                         "(NaN scores included), not just the selected top N")
     ap.add_argument("--no-dedup", dest="dedup", action="store_false",
                     help="keep duplicate SMILES instead of scoring each molecule once")
     ap.add_argument("--no-progress", dest="progress", action="store_false",
@@ -667,21 +697,26 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     csv_path = args.output_dir / f"{args.method}_top{args.top_n}.csv"
     report_path = args.output_dir / f"{args.method}_report.txt"
+    all_scores_path = (
+        args.output_dir / f"{args.method}_all_scores.csv" if args.save_all_scores else None
+    )
 
     t0 = time.time()
     backend = build_backend(args)
     selected, stats = screen(
         args.input, backend, args.smiles_col, args.top_n, args.chunk_size,
-        args.max_rows, args.dedup, args.progress,
+        args.max_rows, args.dedup, args.progress, all_scores_path=all_scores_path,
     )
     selected = _finalize_columns(selected, args.method)
     selected.to_csv(csv_path, index=False)
     elapsed = time.time() - t0
-    write_report(report_path, args, backend, selected, stats, csv_path, elapsed)
+    write_report(report_path, args, backend, selected, stats, csv_path, elapsed,
+                 all_scores_path=all_scores_path)
 
     print(
         f"{args.method}: scored {stats.rows_scored} molecules, kept {len(selected)} "
         f"-> {csv_path} (report: {report_path})"
+        + (f" (all scores: {all_scores_path})" if all_scores_path else "")
     )
 
 

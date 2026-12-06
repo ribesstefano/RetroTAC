@@ -6,7 +6,9 @@ per-fold CV scores, and (optionally) evaluation of the final models on a
 held-out test set. Exports the artifacts a separate plotting script/notebook
 consumes. Final-model test predictions/metrics are cached to
 `{out}/test_predictions.pkl` / `test_metrics.csv` and reused on rerun (pass
-`--force-recompute` to redo).
+`--force-recompute` to redo). Everything printed to the terminal (stdout and
+stderr, plus the traceback if the run fails) is also saved to
+`{out}/report.txt`, overwritten on each run.
 
 Every metric written per fold by train.py (see retrotac.models.metrics
 .compute_all_metrics) is loaded and reported, not just R2:
@@ -52,13 +54,17 @@ Usage
         --evidential-model gnn_routes_evidential --out uncertainty
 """
 import argparse
+import contextlib
+import io
 import json
 import pickle
+import shlex
 import sys
+import traceback
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, TextIO, Tuple
 
 import autorank
 import numpy as np
@@ -1249,14 +1255,72 @@ def run_ensemble_strategies(
 
 
 # ── main ────────────────────────────────────────────────────────────────────
+REPORT_FILENAME = "report.txt"
+
+
+class _Tee(io.TextIOBase):
+    """Write-through text stream: everything written goes to `stream` and `log`."""
+
+    def __init__(self, stream: TextIO, log: TextIO) -> None:
+        self._stream, self._log = stream, log
+
+    def write(self, s: str) -> int:
+        self._stream.write(s)
+        self._log.write(s)
+        return len(s)
+
+    def flush(self) -> None:
+        self._stream.flush()
+        self._log.flush()
+
+    def isatty(self) -> bool:            # keep tty-dependent behaviour (e.g. tqdm) unchanged
+        return self._stream.isatty()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+
+@contextlib.contextmanager
+def tee_output(path: Path) -> Iterator[None]:
+    """Mirror stdout and stderr into `path` (overwritten) for the duration of the block.
+
+    An exception escaping the block has its traceback appended to `path` too
+    (the interpreter still prints it to the terminal once, as usual).
+    """
+    with open(path, "w", encoding="utf-8") as log:
+        old_out, old_err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = _Tee(old_out, log), _Tee(old_err, log)
+        try:
+            yield
+        except BaseException:
+            sys.stdout.flush(); sys.stderr.flush()
+            log.write("\n" + traceback.format_exc())
+            raise
+        finally:
+            sys.stdout.flush(); sys.stderr.flush()
+            sys.stdout, sys.stderr = old_out, old_err
+
+
 def main() -> None:
-    """CLI entry point: load CV fold metrics, run AutoRank, and optionally test-eval."""
+    """CLI entry point: load CV fold metrics, run AutoRank, and optionally test-eval.
+
+    Everything printed (stdout and stderr) is also saved to
+    `{output_root}/results/{out}/report.txt`.
+    """
     args    = parse_args()
+    out_dir = args.output_root / "results" / args.out
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tee_output(out_dir / REPORT_FILENAME):
+        print(f"# evaluation.py report -- {datetime.now().isoformat(timespec='seconds')}")
+        print(f"# command: {' '.join(shlex.quote(a) for a in sys.argv)}\n")
+        _run(args, out_dir)
+
+
+def _run(args: argparse.Namespace, out_dir: Path) -> None:
+    """Body of `main`, run with output mirrored to the report file."""
     cfg     = ModelsConfig.load(args.config)
     cv_dir     = args.output_root / "cv"
     models_dir = args.output_root / "models"
-    out_dir    = args.output_root / "results" / args.out
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     print("[1/3] Loading CV fold metrics...")
     wide, long = build_cv_frames(
@@ -1357,7 +1421,7 @@ def main() -> None:
         clf_threshold=cfg.hpo.classification_threshold, n_test=n_test,
     )
 
-    print(f"\n[3/3] Done. Artifacts in {out_dir}")
+    print(f"\n[3/3] Done. Artifacts in {out_dir} (log: {out_dir / REPORT_FILENAME})")
 
 
 if __name__ == "__main__":

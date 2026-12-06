@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --account=Berzelius-2026-62
+#SBATCH --account=Berzelius-2026-299
 #SBATCH --partition=berzelius
 #SBATCH --gpus=1
 #SBATCH --reservation=1g.10gb
@@ -35,6 +35,7 @@ PREFIX=${PREFIX:-routes}
 N_TRIALS=${N_TRIALS:-25}
 CACHE_DIR=${CACHE_DIR:-outputs/feature_cache_routes}
 DEVICE=${DEVICE:-cuda}   # torch.device("gpu") is invalid; xgboost/lightning both take cuda
+SCAFFOLD_COL=${SCAFFOLD_COL:-wh_smiles}
 
 # Seeds MUST match cross_validation.seeds in $CONFIG; folds are 0..N_FOLDS-1.
 SEEDS=(42 123 456 789 1011)
@@ -57,4 +58,4 @@ apptainer exec --nv $(bash apptainer/bind_live_repo.sh) \
     --seed "$SEED" \
     --fold "$FOLD" \
     --device "$DEVICE" \
-    --scaffold-col wh_smiles
+    --scaffold-col "$SCAFFOLD_COL"

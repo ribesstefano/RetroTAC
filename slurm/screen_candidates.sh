@@ -8,7 +8,7 @@
 #SBATCH --partition=berzelius
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=16
-#SBATCH --time=1-00:00:00
+#SBATCH --time=02:00:00
 #SBATCH -J screening
 #SBATCH --output=logs/screening/%x_%j.out
 #SBATCH --error=logs/screening/%x_%j.err
@@ -61,11 +61,20 @@ cd "${SLURM_SUBMIT_DIR:-$(pwd)}"
 module purge 2>/dev/null || true
 unset PYTHONPATH
 
-INPUT=${INPUT:-outputs/negative_data/synthetic_standardized.csv}
+# The screening pool: a 10k-row sample of outputs/negative_data/
+# synthetic_standardized.csv (~1.3M rows), from which each method selects its
+# top 100. The default wall time above is sized for this pool -- a larger pool
+# scales roughly linearly (the 100k sample ~10x, the full file ~130x), so raise
+# --time accordingly when overriding INPUT (partition maximum: 3-00:00:00).
+INPUT=${INPUT:-outputs/screening/synthetic_standardized_sample10000.csv}
 SMILES_COL=${SMILES_COL:-PROTAC SMILES}
 OUTPUT_DIR=${OUTPUT_DIR:-outputs/screening}
 TOP_N=${TOP_N:-100}
 CHUNK_SIZE=${CHUNK_SIZE:-5000}
+# Keep every molecule's score, not just the selected top N (cheap at this pool
+# size, and what any cross-method comparison needs). SAVE_ALL_SCORES=0 to skip.
+SAVE_ALL=()
+[ "${SAVE_ALL_SCORES:-1}" = "1" ] && SAVE_ALL=(--save-all-scores)
 
 case "$METHOD" in
     retrotac)
@@ -138,4 +147,4 @@ GPU="$GPU" bash scripts/screening/run_screening.sh "$METHOD" \
     --top-n "$TOP_N" \
     --chunk-size "$CHUNK_SIZE" \
     --no-progress \
-    "${EXTRA[@]}" "$@"
+    "${SAVE_ALL[@]}" "${EXTRA[@]}" "$@"

@@ -10,7 +10,11 @@ between, "⊖" markers on each disconnection edge.
 
 The random seed picks *which* matching route to show, not whether one
 exists -- reseed to page through different examples of roughly the same
-shape.
+shape. --min-score/--max-score additionally filter on the same structural
+synthesizability score shown on the tree plot's target label (see
+`route_tree_score.compute_metrics`), and --exclude-rows skips row indices
+already sampled in an earlier run (so a later call can pick fresh examples
+without duplicating a previous batch).
 
 Reuses `retro_scores/route_scores/route_tree_score.py`'s `parse_route`/
 `RouteTree` for all route-dict parsing (see that module's docstring for the
@@ -21,6 +25,12 @@ Usage
 -----
     python scripts/dataset/sample_route_tree.py data/routes/routes.csv \\
         --output-dir data/examples/route_trees --seed 0
+
+    # Only routes scoring >= 0.7, skipping ones already pulled into an
+    # earlier batch:
+    python scripts/dataset/sample_route_tree.py data/routes/routes.csv \\
+        --output-dir figures/routes_batch_04 --seed 1 --n-examples 10 \\
+        --min-score 0.7 --exclude-rows 6842,10856,2018,18471,15402,11475
 """
 
 from __future__ import annotations
@@ -37,7 +47,7 @@ import pandas as pd
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_PROJECT_ROOT / "retro_scores"))
 
-from route_scores.route_tree_score import RouteTree, ScoringConfig, parse_route, score_route  # noqa: E402
+from route_scores.route_tree_score import RouteTree, ScoringConfig, compute_metrics, parse_route, score_route  # noqa: E402
 
 Candidate = Tuple[int, RouteTree]
 
@@ -106,6 +116,41 @@ def filter_by_shape(
         n_leaves = len(tree.leaves)
         if min_steps <= n_steps <= max_steps and min_leaves <= n_leaves <= max_leaves:
             kept.append((idx, tree))
+    return kept
+
+
+def filter_by_score(
+    candidates: Sequence[Candidate],
+    config: ScoringConfig,
+    min_score: Optional[float],
+    max_score: Optional[float],
+) -> List[Candidate]:
+    """Keep only candidates whose structural synthesizability score falls in [min_score, max_score].
+
+    Every candidate here is already a resolved, non-empty-route tree (see
+    :func:`load_resolved_candidates`), so its score is always the structural
+    score from :func:`compute_metrics` -- the same quantity
+    ``score_route(True, route, config).synthesizability`` would return for
+    these rows, computed directly from the already-parsed tree instead of
+    re-parsing the route dict.
+
+    Args:
+        candidates: ``(row_index, RouteTree)`` pairs.
+        config: Scoring config (see ``config/route_scoring.yaml``).
+        min_score: Inclusive lower bound, or None for no lower bound.
+        max_score: Inclusive upper bound, or None for no upper bound.
+
+    Returns:
+        The subset of *candidates* meeting the score bounds.
+    """
+    kept: List[Candidate] = []
+    for idx, tree in candidates:
+        score = compute_metrics(tree, config).structural_score
+        if min_score is not None and score < min_score:
+            continue
+        if max_score is not None and score > max_score:
+            continue
+        kept.append((idx, tree))
     return kept
 
 
@@ -475,6 +520,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--min-leaves", type=int, default=2, help="Minimum number of building blocks (leaves).")
     parser.add_argument("--max-leaves", type=int, default=4, help="Maximum number of building blocks (leaves).")
     parser.add_argument(
+        "--min-score", type=float, default=None,
+        help="Minimum structural synthesizability score (see route_tree_score.py), inclusive. Default: unset, "
+        "i.e. no lower bound.",
+    )
+    parser.add_argument(
+        "--max-score", type=float, default=None,
+        help="Maximum structural synthesizability score, inclusive. Default: unset, i.e. no upper bound.",
+    )
+    parser.add_argument(
+        "--exclude-rows", type=str, default=None,
+        help="Comma-separated row indices (into --input_csv) to skip, e.g. ones already sampled in an earlier "
+        "run. Default: unset, i.e. no exclusions.",
+    )
+    parser.add_argument(
         "--plot", action=argparse.BooleanOptionalAction, default=True,
         help="Render each picked route as a tree PNG (default: on; needs matplotlib).",
     )
@@ -497,6 +556,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             raise SystemExit(f"column '{column}' not found. Available: {list(df.columns)}")
 
     candidates = load_resolved_candidates(df, route_col=args.route_col, resolved_col=args.resolved_col)
+    if args.exclude_rows:
+        excluded = {int(tok) for tok in args.exclude_rows.split(",") if tok.strip()}
+        candidates = [(idx, tree) for idx, tree in candidates if idx not in excluded]
+
     shaped = filter_by_shape(candidates, args.min_steps, args.max_steps, args.min_leaves, args.max_leaves)
     print(
         f"{len(candidates)} resolved routes with a tree; {len(shaped)} fall inside "
@@ -507,14 +570,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "No route matches that window -- widen --min-steps/--max-steps/--min-leaves/--max-leaves."
         )
 
+    # Loaded eagerly whenever a score filter is set (needed to compute the
+    # filter itself), not just lazily for --plot's target label.
+    need_scoring_config = args.plot or args.min_score is not None or args.max_score is not None
+    scoring_config = ScoringConfig.from_yaml(args.scoring_config) if need_scoring_config else None
+
+    if args.min_score is not None or args.max_score is not None:
+        scored = filter_by_score(shaped, scoring_config, args.min_score, args.max_score)
+        print(
+            f"{len(scored)} of those fall inside score bounds "
+            f"[{args.min_score if args.min_score is not None else '-inf'}, "
+            f"{args.max_score if args.max_score is not None else '+inf'}]."
+        )
+        shaped = scored
+        if not shaped:
+            raise SystemExit("No route matches that score window -- widen --min-score/--max-score.")
+
     picked = pick_examples(shaped, args.seed, args.n_examples)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Loaded lazily, and only used below when --plot is set: scoring needs
-    # RDKit heavy-atom counts, so it stays out of the (pure Python, fast)
-    # selection pass above and off the --no-plot path entirely.
-    scoring_config = ScoringConfig.from_yaml(args.scoring_config) if args.plot else None
 
     for rank, (row_index, tree) in enumerate(picked):
         stem = f"example_{rank:02d}_row{row_index}"
