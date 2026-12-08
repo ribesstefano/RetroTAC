@@ -377,6 +377,36 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
     --shared-test-set data/deeppsa/shared_test_set/shared_test_set.csv
 ```
 
+## CheMeleon Domain Pretraining
+
+An optional arm that adapts the GNN backbone to PROTAC chemical space *before* the fine-tuning in [Training](#training) above, using no labels. CheMeleon was pretrained by regressing a D-MPNN onto classical molecular descriptors of 1M PubChem molecules, with a random fraction of the descriptor targets masked out of the loss each step ([arXiv:2506.15792](https://arxiv.org/abs/2506.15792)); continuing that objective on PROTACs needs only SMILES, since the targets are computed from each molecule itself.
+
+Build the pool from the enumerated PROTAC library's own train/validation/test splits. Every SMILES is standardized with `retrotac.chem_utils.std_smiles` — the same helper the surrogate's features use — and molecules also present in `data/routes/routes.csv` are removed, so the backbone never sees a molecule it will later be evaluated on. Writes `data/pretraining/pretraining_pool.csv`.
+
+```bash
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
+  python scripts/pretraining/build_pretraining_pool.py \
+    --output data/pretraining/pretraining_pool.csv
+```
+
+Continue pretraining, then export the adapted encoder in the released checkpoint's format so it drops straight into `gnn.chemeleon_weights`. `--weights` is downloaded from Zenodo if absent. The descriptor target matrix is cached under `data/pretraining/cache/`, so a rerun with different training hyper-parameters starts immediately.
+
+```bash
+apptainer exec --nv $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
+  python scripts/pretraining/pretrain_chemeleon.py \
+    --pool-csv data/pretraining/pretraining_pool.csv \
+    --weights data/external/chemeleon_mp.pt \
+    --output data/external/chemeleon_mp_protac.pt \
+    --max-mols 50000 --max-epochs 20 --batch-size 256 --device gpu
+```
+
+Then point `gnn.chemeleon_weights` in `config/models_config_routes.yaml` at `data/external/chemeleon_mp_protac.pt` and rerun `sbatch slurm/train_cv_array_gnn.sh`, so the domain-adapted and released backbones are compared under the same 5×5 CV.
+
+Two deliberate departures from the published recipe, both recorded alongside the checkpoint in `chemeleon_mp_protac.json`:
+
+- **Targets are RDKit descriptors** (`retrotac.descriptor_names.DESCRIPTOR_NAMES`, 208 of which 183 survive the constant-column filter), not Mordred's ~1.6k. Mordred is unmaintained on current numpy and far too slow for 70-heavy-atom PROTACs. The released checkpoint ships only the message-passing encoder, so the pretraining head is rebuilt from scratch either way and a different target width costs no transferable weights.
+- **`--max-lr` defaults to 1e-4**, an order of magnitude below the from-scratch schedule, because the encoder starts already trained.
+
 ## Negative Data
 
 Score the enumerated PROTAC library with the ensemble, recording each molecule's mean prediction and its members' standard deviation. Produces `outputs/negative_data/predictions.csv`.
