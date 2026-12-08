@@ -71,6 +71,37 @@ def _norm_resolved(x: Any) -> Optional[bool]:
     return bool(x)  # bool, numpy.bool_, 1/0
 
 
+def _norm_depth(x: Any) -> Optional[int]:
+    """Coerce a CSV `resolved_depth` value to an int, or None if missing.
+
+    pandas writes an integer-valued float column as "9.0", so a plain
+    `int(cell)` raises ValueError on its own output. Mirrors `_norm_resolved`,
+    which exists for the same reason on the `resolved` column.
+
+    Args:
+        x: Raw value from the `resolved_depth` column (int, float, str, NaN,
+            or None).
+
+    Returns:
+        The depth as an int, or None if the value is missing/unparseable.
+    """
+    if x is None:
+        return None
+    if isinstance(x, str):
+        x = x.strip()
+        if not x:
+            return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    import math
+
+    if math.isnan(v):
+        return None
+    return int(v)
+
+
 def describe_molecule(smi: str) -> str:
     """Compact, LLM-facing descriptor line for the routeless (unresolved) case.
 
@@ -208,6 +239,41 @@ def parse_route(
     return pr
 
 
+# The route CSVs were renamed to camelCase after this module was written
+# (`data/sets/routes_*.csv` now ships `smiles`/`buildingBlocks`/`resolvedDepth`,
+# while `data/llm_scoring/*.csv` still has the names below). `parse_route_row`
+# falls back to a routeless molecule for a missing column instead of raising,
+# so an unmapped spelling costs every building block silently -- and re-tags
+# purchasable leaves as UNRESOLVED dead ends, which actively misleads the
+# judge. Accept both spellings.
+_COLUMN_ALIASES = {
+    "smiles": "SMILES",
+    "buildingBlocks": "BBs",
+    "building_blocks": "BBs",
+    "resolvedDepth": "resolved_depth",
+    "searchDuration": "search_duration",
+}
+
+
+def _canonical_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Map known route-CSV column spellings onto the names this module reads.
+
+    A canonical name already present always wins, so a CSV carrying both
+    spellings is never silently overridden by its alias.
+
+    Args:
+        row: One CSV row as a dict, in either spelling.
+
+    Returns:
+        A copy with canonical keys added for any alias found.
+    """
+    out = dict(row)
+    for alias, canonical in _COLUMN_ALIASES.items():
+        if canonical not in out and alias in out:
+            out[canonical] = out[alias]
+    return out
+
+
 def parse_route_row(row: Dict[str, Any]) -> ParsedRoute:
     """Parse one pandas row (dict) from the CSV.
 
@@ -227,6 +293,7 @@ def parse_route_row(row: Dict[str, Any]) -> ParsedRoute:
     Returns:
         The parsed ParsedRoute for this row.
     """
+    row = _canonical_row(row)
     bbs = row.get("BBs")
     if isinstance(bbs, str):
         try:
@@ -250,7 +317,7 @@ def parse_route_row(row: Dict[str, Any]) -> ParsedRoute:
             reactions=[],
             building_blocks=list(bbs) if bbs else [],
             resolved=resolved,
-            resolved_depth=row.get("resolved_depth"),
+            resolved_depth=_norm_depth(row.get("resolved_depth")),
         )
     else:
         pr = parse_route(
@@ -258,7 +325,7 @@ def parse_route_row(row: Dict[str, Any]) -> ParsedRoute:
             target=row.get("SMILES"),
             building_blocks=bbs,
             resolved=resolved,
-            resolved_depth=row.get("resolved_depth"),
+            resolved_depth=_norm_depth(row.get("resolved_depth")),
         )
 
     # A resolved route with 0 reactions (route == "{}") disconnects into
@@ -360,7 +427,7 @@ def render_route_for_llm(pr: ParsedRoute) -> RenderedRoute:
     # if pr.resolved is not None:
     #     meta.append(f"resolved={pr.resolved}")
     if pr.resolved_depth is not None:
-        meta.append(f"resolved_depth={int(pr.resolved_depth)}")
+        meta.append(f"resolved_depth={_norm_depth(pr.resolved_depth)}")
     meta.append(f"n_steps={len(pr.reactions)}")
     meta.append(f"n_building_blocks={len(pr.building_blocks)}")
     if pr.unresolved_leaves:
