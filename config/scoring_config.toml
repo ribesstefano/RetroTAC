@@ -1,0 +1,95 @@
+# Chemistry scoring configuration for scripts/chem_mol_scoring/ and
+# scripts/chem_route_scoring/. Loaded by src/protac_synth/chem_scoring/config.py.
+#
+# Sections are grouped by HOW a score is derived:
+#   [rule_based.*] -- deterministic, fragment-contribution or descriptor scores
+#                      (no training data, no model weights).
+#   [ai_based.*]    -- learned models (trained on reaction/complexity data).
+#   [route.*]       -- route-level metrics (structural + molecule-score rollups).
+#
+# Every scorer has its own `enabled` flag so a run can turn individual scores
+# on/off without touching CLI flags or code.
+
+[rule_based.sa_score]
+enabled = true
+# Ertl & Schuffenhauer, J. Cheminform. 1:8 (2009). Range ~[1, 10], LOW = easy.
+
+[rule_based.np_score]
+enabled = true
+# Ertl, Roggo & Schuffenhauer, J. Chem. Inf. Model. 48:68 (2008).
+# Range ~[-5, 5], HIGH = more natural-product-like.
+
+[rule_based.qed]
+enabled = true
+# Bickerton et al., Nat. Chem. 4:90 (2012). Range [0, 1], HIGH = more drug-like.
+
+[rule_based.descriptors]
+enabled = true
+# Plain RDKit descriptors, computed once per molecule and written as desc_<name>.
+# Names must match keys in protac_synth.chem_scoring.rule_based.DESCRIPTORS.
+names = [
+    "MolWt",
+    "HeavyAtomCount",
+    "TPSA",
+    "FractionCSP3",
+    "NumRotatableBonds",
+    "RingCount",
+    "NumAromaticRings",
+    "NumHDonors",
+    "NumHAcceptors",
+    "NumStereoCenters",
+    "NumSpiroAtoms",
+    "NumBridgeheadAtoms",
+    "BertzCT",
+]
+
+[ai_based.scscore]
+enabled = true
+# Coley et al., J. Chem. Inf. Model. 58:252 (2018) -- MLP trained on Reaxys
+# reaction precedent so that products score higher than reactants.
+# Range (1, 5), HIGH = more synthetically complex. Ported (numpy inference
+# only) from https://github.com/connorcoley/scscore (MIT licence).
+# `weights_path` is resolved relative to the project root if not absolute;
+# missing weights degrade to a null score with a single warning, not a crash.
+weights_path = "data/external/scscore/full_reaxys_model_1024bool/model.ckpt-10654.as_numpy.json.gz"
+fp_radius = 2
+fp_length = 1024
+score_scale = 5.0
+
+[ai_based.rascore]
+enabled = true
+# Thakkar et al., Chem. Sci. 12:3339 (2021) -- XGBoost classifier trained on
+# ~200k ChEMBL compounds labelled by whether AiZynthFinder solved them.
+# Range [0, 1] (a probability), HIGH = more retrosynthetically accessible
+# (opposite direction from sa_score/scscore). Converted (native XGBoost
+# format, not the original pickle -- see convert_rascore_model.py) from
+# https://github.com/reymond-group/RAscore (MIT licence).
+# `model_path` is resolved relative to the project root if not absolute;
+# a missing/unconverted model degrades to a null score, not a crash. Run
+# `python scripts/chem_mol_scoring/convert_rascore_model.py` once first.
+model_path = "data/external/rascore/xgb_chembl_ecfp_counts.json"
+fp_radius = 3
+fp_length = 2048
+
+[route.structural]
+enabled = true
+# Cheap, chemistry-free metrics read straight off the parsed route graph:
+# step count, max depth, #building blocks, #unresolved leaves, convergence.
+
+[route.hac_weighted]
+enabled = true
+# Reuses protac_synth.retro_scores.hac_score.compute_hac_weighted_score:
+# heavy-atom-count-weighted stock availability, blended with a route-length
+# penalty (see that module for the exact formula).
+alpha = 0.95
+max_route_length = 20
+
+[route.aggregation]
+enabled = true
+# Rolls the molecule-level scores above up to one row per route.
+methods = ["mean", "median", "min", "max", "std"]
+# Which tagged subset(s) of a route's molecules to aggregate. "all" pools
+# every unique molecule in the route (target + intermediates + building
+# blocks + unresolved leaves); add "target", "intermediate",
+# "building_block", and/or "unresolved" for a per-role breakdown.
+groups = ["all"]
