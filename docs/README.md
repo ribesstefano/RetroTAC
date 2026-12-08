@@ -416,6 +416,8 @@ Two deliberate departures from the published recipe, both recorded alongside the
 - **Targets are RDKit descriptors** (`retrotac.descriptor_names.DESCRIPTOR_NAMES`, 208 of which 190 survive the constant-column filter on a 20k sample), not Mordred's ~1.6k. Mordred is unmaintained on current numpy and far too slow for 70-heavy-atom PROTACs. The released checkpoint ships only the message-passing encoder, so the pretraining head is rebuilt from scratch either way and a different target width costs no transferable weights.
 - **`--max-lr` defaults to 1e-4**, an order of magnitude below the from-scratch schedule, because the encoder starts already trained.
 
+A reference run on 20k molecules (19k train / 1k val, 8 epochs, batch 64, ~8.5 min per epoch on CPU — Metal gives nothing here, 20.2 mol/s against 20.8) took val loss from 0.368 to 0.0965 and val RMSE from 0.607 to 0.311, monotonically and without train/val separating (0.0955 vs 0.0965 at the end). Relative to the released weights the encoder moved 1.6% in `W_i` up to 10.5% in `W_o.bias` — adaptation, not overwriting. Early stopping never fired, so that run is bounded by `--max-epochs`, not converged; treat it as a floor.
+
 ## Negative Data
 
 Score the enumerated PROTAC library with the ensemble, recording each molecule's mean prediction and its members' standard deviation. Produces `outputs/negative_data/predictions.csv`.

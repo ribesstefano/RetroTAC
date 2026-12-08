@@ -67,6 +67,7 @@ Arguments:
                        Throwaway pretraining head.
     --device           "cpu", "mps", or "gpu".
     --cache-dir        Where compute_descriptor_targets.py left the target matrix.
+    --log-dir          Where per-epoch metrics.csv is written.
     --seed             Global seed.
 """
 
@@ -87,6 +88,7 @@ from chemprop import models as cpmodels
 from chemprop import nn as cpnn
 from lightning import pytorch as pl
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+from lightning.pytorch.loggers import CSVLogger
 from pool_cache import cache_path_for, select_pool
 from torch import Tensor
 
@@ -179,6 +181,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--device", default="cpu", choices=("cpu", "mps", "gpu"))
     p.add_argument("--cache-dir", default="data/pretraining/cache")
+    p.add_argument("--log-dir", default="outputs/pretraining")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -365,13 +368,17 @@ def main() -> None:
         dirpath=tmpdir, monitor="val_loss", mode="min", save_top_k=1, filename="best"
     )
     early = EarlyStopping(monitor="val_loss", patience=args.patience, mode="min")
+    # Lightning's rich progress bar renders nothing useful into a redirected
+    # log, and an epoch here takes ~15 min, so per-epoch metrics go to a CSV
+    # that can be tailed while the run is in flight.
     trainer = pl.Trainer(
         accelerator=args.device,
         devices=1,
         max_epochs=args.max_epochs,
-        logger=False,
+        logger=CSVLogger(save_dir=args.log_dir, name="pretrain_chemeleon"),
+        log_every_n_steps=50,
         enable_checkpointing=True,
-        enable_progress_bar=True,
+        enable_progress_bar=False,
         callbacks=[early, ckpt_cb],
     )
     trainer.fit(mpnn, train_loader, val_loader)
