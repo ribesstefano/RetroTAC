@@ -153,7 +153,7 @@ LEAK_REPORT_MODES = ("exact", "murcko", "generic")
 
 
 def strip_dummy_atoms(smi: Optional[str]) -> Optional[str]:
-    """Remove PROTAC-Splitter attachment-point dummies ([*:1] / [*:2]) from a fragment SMILES.
+    """Cap PROTAC-Splitter attachment-point dummies ([*:1] / [*:2]) off a fragment SMILES.
 
     Component SMILES come out of PROTAC-Splitter tagged with the dummy atoms marking
     where the fragment was cut. Those are kept out of the leak key on purpose: the same
@@ -161,12 +161,19 @@ def strip_dummy_atoms(smi: Optional[str]) -> Optional[str]:
     dummy position split it into two leak groups would put it on both sides of the split
     -- exactly the leak this is meant to close.
 
+    Each dummy becomes a hydrogen rather than being deleted outright. Deleting it leaves
+    the neighbour's valence short, and RDKit then refuses to sanitize the result whenever
+    the attachment sits on an aromatic ring nitrogen -- 38 of this dataset's warheads,
+    which would have been left with no leak key at all, hence unconstrained. Capping with
+    H gives the identical molecule wherever deletion worked, and a valid one where it
+    did not.
+
     Args:
         smi: Fragment SMILES, possibly dummy-tagged; NaN/None/unparseable tolerated.
 
     Returns:
-        Canonical SMILES of the fragment with every dummy atom deleted, or None if
-        *smi* is missing, unparseable, or nothing is left after deletion.
+        Canonical SMILES of the capped fragment, or None if *smi* is missing,
+        unparseable, or nothing is left once the dummies are capped.
     """
     if not isinstance(smi, str) or not smi:
         return None
@@ -174,15 +181,20 @@ def strip_dummy_atoms(smi: Optional[str]) -> Optional[str]:
     if mol is None:
         return None
     rw = Chem.RWMol(mol)
-    # Descending index order: RemoveAtom renumbers everything above the removed atom.
-    for idx in sorted((a.GetIdx() for a in rw.GetAtoms() if a.GetAtomicNum() == 0), reverse=True):
-        rw.RemoveAtom(idx)
+    for atom in rw.GetAtoms():
+        if atom.GetAtomicNum() == 0:
+            atom.SetAtomicNum(1)
+            atom.SetIsotope(0)
+            atom.SetAtomMapNum(0)
+            # Let the neighbour recompute implicit Hs, so RemoveHs can fold this one in.
+            atom.SetNoImplicit(False)
     try:
-        bare = rw.GetMol()
-        Chem.SanitizeMol(bare)
+        capped = rw.GetMol()
+        Chem.SanitizeMol(capped)
+        capped = Chem.RemoveHs(capped)
     except Exception:  # noqa: BLE001 - a fragment we can't sanitize just gets no leak key
         return None
-    out = Chem.MolToSmiles(bare)
+    out = Chem.MolToSmiles(capped)
     return out or None
 
 
@@ -651,6 +663,15 @@ def _fill_groups_to_target(
         # by as little as possible instead of by whichever group the shuffle drew first.
         closest = min(range(len(groups)), key=lambda i: (abs(len(groups[i]) - target), i))
         selected = list(groups[closest])
+    elif len(selected) < target * (1.0 - slack):
+        # Not a silent near-miss: the groups are too coarse for this target, which is what
+        # happens once big Butina clusters percolate through the leak groups. Say so, since
+        # the achieved percentage alone looks like a bug.
+        print(
+            f"  WARNING: only {len(selected)}/{target} rows could be filled without exceeding "
+            f"{limit:.0f}; the groups are too large for this target. Largest group: "
+            f"{max(len(g) for g in groups)} rows."
+        )
     return selected
 
 

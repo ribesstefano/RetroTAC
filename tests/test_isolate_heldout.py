@@ -40,6 +40,17 @@ LINKER = "C(=O)CCOCC[*:2]"
 E3 = "O=C1CCC(N2C(=O)c3ccccc3C2=O)C(=O)N1[*:2]"
 
 
+#: Attachment on an aromatic ring nitrogen: deleting the dummy leaves a valence RDKit
+#: refuses to sanitize, so this one only keys at all because the dummy is capped with H.
+WARHEAD_RING_N = "ONC1CCc2cc(-c3cn([*:1])nc3-c3ccncc3)ccc21"
+
+
+def test_strip_dummy_atoms_handles_ring_nitrogen_attachment(ih):
+    """The 38 warheads in this dataset that deletion-based stripping dropped must still key."""
+    assert ih.strip_dummy_atoms(WARHEAD_RING_N) == "ONC1CCc2cc(-c3c[nH]nc3-c3ccncc3)ccc21"
+    assert ih.component_scaffold(WARHEAD_RING_N, "generic") is not None
+
+
 def test_strip_dummy_atoms_removes_attachment_points(ih):
     bare = ih.strip_dummy_atoms(WARHEAD_A)
     assert "*" not in bare
