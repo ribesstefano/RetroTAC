@@ -37,6 +37,9 @@ Targets are winsorized at +/-`--winsorize` standard deviations after z-scoring
 (as in the paper) and the loss masks out a random `--target-dropout` fraction of
 them per step.
 
+The descriptor targets come from `compute_descriptor_targets.py`, which must be
+run first with the same `--pool-csv` / `--max-mols` / `--seed`.
+
 Usage
 -----
     python scripts/pretraining/pretrain_chemeleon.py \\
@@ -63,8 +66,7 @@ Arguments:
     --ffn-hidden-dim/--ffn-n-layers/--dropout
                        Throwaway pretraining head.
     --device           "cpu", "mps", or "gpu".
-    --n-jobs           Worker processes for descriptor computation.
-    --cache-dir        Where to cache the descriptor target matrix.
+    --cache-dir        Where compute_descriptor_targets.py left the target matrix.
     --seed             Global seed.
 """
 
@@ -85,9 +87,9 @@ from chemprop import models as cpmodels
 from chemprop import nn as cpnn
 from lightning import pytorch as pl
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+from pool_cache import cache_path_for, select_pool
 from torch import Tensor
 
-from retrotac.chem_utils import compute_descriptors, papply, sanitize_matrix, smiles_to_mol
 from retrotac.descriptor_names import DESCRIPTOR_NAMES
 
 logger = logging.getLogger(__name__)
@@ -176,57 +178,46 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ffn-n-layers", type=int, default=1)
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--device", default="cpu", choices=("cpu", "mps", "gpu"))
-    p.add_argument("--n-jobs", type=int, default=-1)
     p.add_argument("--cache-dir", default="data/pretraining/cache")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
 
-def descriptor_row(smiles: str) -> np.ndarray:
-    """Compute the RDKit descriptor vector for one standardized SMILES.
+def load_descriptor_targets(smiles: pd.Series, cache_path: Path) -> np.ndarray:
+    """Load the descriptor target matrix for this exact molecule selection.
 
-    Module-level (not a closure) so ``papply`` can ship it to worker processes.
-
-    Args:
-        smiles: Standardized SMILES string.
-
-    Returns:
-        Float32 array of length ``len(DESCRIPTOR_NAMES)``; all-NaN if the SMILES
-        does not parse.
-    """
-    return compute_descriptors(smiles_to_mol(smiles))
-
-
-def descriptor_targets(
-    smiles: pd.Series, cache_path: Path, n_jobs: int
-) -> np.ndarray:
-    """Compute (or load) the descriptor target matrix for a pool.
-
-    Descriptors over 70-heavy-atom PROTACs cost ~50 ms each, so the matrix is
-    cached against the exact molecule list it was computed from -- a rerun with
-    different training hyper-parameters then starts immediately.
+    The matrix is not computed here: at ~50 ms per 70-heavy-atom PROTAC it has
+    to be parallelized, and parallelizing it from this script does not work --
+    spawn-mode workers re-import it, torch and all. ``compute_descriptor_targets
+    .py`` exists for that, and this function refuses to guess if its output is
+    missing or was computed from different molecules.
 
     Args:
-        smiles: Standardized pool SMILES.
-        cache_path: ``.npz`` path to read from / write to.
-        n_jobs: Worker processes passed to ``papply``.
+        smiles: Standardized pool SMILES, as ``select_pool`` returned them.
+        cache_path: ``.npz`` written by ``compute_descriptor_targets.py``.
 
     Returns:
         Float32 array of shape [len(smiles), len(DESCRIPTOR_NAMES)].
-    """
-    if cache_path.exists():
-        cached = np.load(cache_path, allow_pickle=True)
-        if np.array_equal(cached["smiles"], smiles.to_numpy()):
-            logger.info("descriptor cache hit: %s", cache_path)
-            return cached["X"]
-        logger.info("descriptor cache stale (different molecules), recomputing")
 
-    rows = papply(smiles, descriptor_row, "Computing descriptor targets", n_jobs=n_jobs)
-    X = sanitize_matrix(np.vstack(rows.to_numpy()))
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(cache_path, X=X, smiles=smiles.to_numpy())
-    logger.info("wrote descriptor cache %s", cache_path)
-    return X
+    Raises:
+        FileNotFoundError: If the cache does not exist.
+        ValueError: If the cache holds a different molecule list, which would
+            mean regressing the encoder onto another run's targets.
+    """
+    if not cache_path.exists():
+        raise FileNotFoundError(
+            f"no descriptor cache at {cache_path}; run "
+            "scripts/pretraining/compute_descriptor_targets.py with the same "
+            "--pool-csv / --max-mols / --seed first"
+        )
+    cached = np.load(cache_path, allow_pickle=True)
+    if not np.array_equal(cached["smiles"], smiles.to_numpy()):
+        raise ValueError(
+            f"{cache_path} was computed from a different molecule list; "
+            "recompute it with this run's --pool-csv / --max-mols / --seed"
+        )
+    logger.info("loaded descriptor targets from %s", cache_path)
+    return cached["X"]
 
 
 def scale_targets(
@@ -294,15 +285,20 @@ def main() -> None:
     args = parse_args()
     pl.seed_everything(args.seed, workers=True)
 
-    pool = pd.read_csv(args.pool_csv, usecols=[args.smiles_col])
-    pool = pool.dropna(subset=[args.smiles_col]).drop_duplicates(subset=[args.smiles_col])
-    if args.max_mols is not None and len(pool) > args.max_mols:
-        pool = pool.sample(n=args.max_mols, random_state=args.seed)
-    smiles = pool[args.smiles_col].reset_index(drop=True)
+    smiles = select_pool(
+        pd.read_csv(args.pool_csv, usecols=[args.smiles_col]),
+        args.smiles_col,
+        args.max_mols,
+        args.seed,
+    )
     logger.info("pool: %d molecules", len(smiles))
 
-    cache_name = f"{Path(args.pool_csv).stem}_desc_n{len(smiles)}_s{args.seed}.npz"
-    X = descriptor_targets(smiles, Path(args.cache_dir) / cache_name, args.n_jobs)
+    X = load_descriptor_targets(
+        smiles,
+        cache_path_for(
+            Path(args.cache_dir), args.pool_csv, len(smiles), args.seed
+        ),
+    )
 
     rng = np.random.default_rng(args.seed)
     idx = rng.permutation(len(smiles))

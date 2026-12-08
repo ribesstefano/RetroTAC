@@ -389,7 +389,16 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
     --output data/pretraining/pretraining_pool.csv
 ```
 
-Continue pretraining, then export the adapted encoder in the released checkpoint's format so it drops straight into `gnn.chemeleon_weights`. `--weights` is downloaded from Zenodo if absent. The descriptor target matrix is cached under `data/pretraining/cache/`, so a rerun with different training hyper-parameters starts immediately.
+Compute the descriptor targets into `data/pretraining/cache/` — pure CPU, so a login node is fine. This is its own step because RDKit's descriptor block costs ~50 ms per PROTAC and so has to be parallelized, which cannot be done from inside the training script: spawn-mode workers re-import their parent, torch and all, and eleven of them racing through that import were observed to die and leave the parent blocked forever.
+
+```bash
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
+  python scripts/pretraining/compute_descriptor_targets.py \
+    --pool-csv data/pretraining/pretraining_pool.csv \
+    --max-mols 50000 --seed 42
+```
+
+Continue pretraining on those targets, then export the adapted encoder in the released checkpoint's format so it drops straight into `gnn.chemeleon_weights`. `--weights` is downloaded from Zenodo if absent. `--pool-csv`, `--max-mols` and `--seed` must match the step above; the cache stores the molecule list it was computed from and the run aborts rather than train against another selection's targets.
 
 ```bash
 apptainer exec --nv $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
@@ -397,14 +406,14 @@ apptainer exec --nv $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
     --pool-csv data/pretraining/pretraining_pool.csv \
     --weights data/external/chemeleon_mp.pt \
     --output data/external/chemeleon_mp_protac.pt \
-    --max-mols 50000 --max-epochs 20 --batch-size 256 --device gpu
+    --max-mols 50000 --seed 42 --max-epochs 20 --batch-size 256 --device gpu
 ```
 
 Then point `gnn.chemeleon_weights` in `config/models_config_routes.yaml` at `data/external/chemeleon_mp_protac.pt` and rerun `sbatch slurm/train_cv_array_gnn.sh`, so the domain-adapted and released backbones are compared under the same 5×5 CV.
 
 Two deliberate departures from the published recipe, both recorded alongside the checkpoint in `chemeleon_mp_protac.json`:
 
-- **Targets are RDKit descriptors** (`retrotac.descriptor_names.DESCRIPTOR_NAMES`, 208 of which 183 survive the constant-column filter), not Mordred's ~1.6k. Mordred is unmaintained on current numpy and far too slow for 70-heavy-atom PROTACs. The released checkpoint ships only the message-passing encoder, so the pretraining head is rebuilt from scratch either way and a different target width costs no transferable weights.
+- **Targets are RDKit descriptors** (`retrotac.descriptor_names.DESCRIPTOR_NAMES`, 208 of which 190 survive the constant-column filter on a 20k sample), not Mordred's ~1.6k. Mordred is unmaintained on current numpy and far too slow for 70-heavy-atom PROTACs. The released checkpoint ships only the message-passing encoder, so the pretraining head is rebuilt from scratch either way and a different target width costs no transferable weights.
 - **`--max-lr` defaults to 1e-4**, an order of magnitude below the from-scratch schedule, because the encoder starts already trained.
 
 ## Negative Data
