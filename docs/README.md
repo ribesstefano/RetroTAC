@@ -511,6 +511,26 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/inference.sif \
         --input-dir outputs/screening --top-n 100 --smiles-col "PROTAC SMILES"
 ```
 
+## LLM-as-Judge Route Scoring
+
+An optional comparison arm, **not** part of the published label — the training target comes from `retro_scores/route_scores/route_tree_score.py`. Outputs land in `data/llm_scoring/`.
+
+Note the bind differs from every other command here: `bind_live_repo.sh` mounts tracked paths individually and so does **not** mount `.env`, which is where `GEMINI_API_KEY` / `OPENROUTER_API_KEY` live. Binding the repo at its own path keeps `load_dotenv` working and leaves the input/output paths meaning the same thing inside and outside the container.
+
+```bash
+env -u PYTHONPATH apptainer exec --bind "$PWD":"$PWD" --pwd "$PWD" \
+    apptainer/scoring.sif \
+    python scripts/llm_scoring/llm_scoring.py \
+        data/sets/routes_test.csv \
+        data/llm_scoring/routes_with_score.csv \
+        --k 3 --threads 8 --cot \
+        --model openrouter/google/gemini-2.5-flash-lite
+```
+
+Run it **as a script, not with `-m`**: the modules import their siblings flatly, so `python -m scripts.llm_scoring.llm_scoring` fails. `apptainer/scoring.sif` is the only image carrying `dspy`. See `scripts/llm_scoring/README.md` for the PROTAC/non-PROTAC classifier and the SLURM submitters.
+
+**Confirm your partition has outbound internet before a long run.** The judge calls an external API and compute nodes here have no reliable outbound access; `scripts/slurm/submit_llm_scoring.py --dry-run` prints the sbatch script without submitting.
+
 ## ShallowTree Sensitivity Analysis
 
 Isolate 100 representative molecules from the enumerated PROTAC library to run ShallowTree on $N = 3$ different random seeds and with $M = 2$ different budgets, i.e., 30 (default) and 10 minutes.
