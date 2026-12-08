@@ -66,7 +66,7 @@ training = [
 # hand per retro_scores/README.md; see apptainer/scoring.def, which bakes
 # both halves into one image.
 # -> apptainer/scoring.def
-scoring = ["dspy>=2.6", "pydantic>=2.0"]
+scoring = ["dspy>=3.2,<4", "pydantic>=2.0"]
 
 # Test suite for the scoring server and its REINVENT plugin (tests/). The
 # REINVENT-side tests need no REINVENT install -- they import the component
