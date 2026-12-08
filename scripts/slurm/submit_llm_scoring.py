@@ -8,8 +8,9 @@ Build and submit an LLM-as-judge route-scoring SLURM job
 Single job, not an array: llm_scoring.py already parallelizes LLM calls
 internally via a thread pool (--threads), so one job with enough threads
 covers the whole CSV. LLM scoring's dependencies (dspy, litellm, ...) live in
-the `scoring` optional extra, not installed by plain `uv sync`, so the job
-runs via `uv run --extra scoring` rather than an already-activated .venv.
+the `scoring` optional extra, which maps onto apptainer/scoring.sif -- the only
+image that carries them -- so the job runs inside that container. There is no
+venv and no host `uv` here; see CLAUDE.md.
 
 Usage
 -----
@@ -31,6 +32,8 @@ from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCORER = _PROJECT_ROOT / "scripts" / "llm_scoring" / "llm_scoring.py"
+# apptainer/scoring.sif is the only image whose profile carries dspy.
+IMAGE = _PROJECT_ROOT / "apptainer" / "scoring.sif"
 
 
 def parse_args() -> argparse.Namespace:
@@ -148,16 +151,23 @@ def main() -> None:
 #SBATCH --error={log_dir}/{args.job_name}_%j.err
 {mail_line}
 
-module load Mambaforge/23.3.1-1-hpc1-bdist
-eval "$(conda shell.bash hook)"
-mamba activate env-retrotac
+# No venv and no module-loaded Python: the image brings its own. A host
+# PYTHONPATH would shadow /opt/venv, so clear it (see CLAUDE.md).
+module purge
+unset PYTHONPATH
 
 cd {_PROJECT_ROOT}
 
 echo "Job started : $(date)"
 echo "Node        : $SLURMD_NODENAME"
 
-uv run --extra scoring {SCORER} \\
+# Run as a script, not with -m: these modules import their siblings flatly
+# (`from models import ...`), which resolves only with the script's own
+# directory on sys.path. API keys reach it via load_dotenv reading .env from
+# the repo root, so no secret is passed on the command line.
+apptainer exec --bind {_PROJECT_ROOT}:{_PROJECT_ROOT} --pwd {_PROJECT_ROOT} \\
+    {IMAGE} \\
+    python {SCORER} \\
     {in_csv} \\
     {out_csv} \\
     {_scorer_args(args)}
