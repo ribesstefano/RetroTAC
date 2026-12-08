@@ -23,16 +23,45 @@ of three RDKit-based methods:
                --adaptive-pct-tolerance points of --heldout-pct -- i.e. a
                "sweet spot" cutoff instead of a fixed --butina-cutoff guess.
 
+Component-leakage constraint
+---------------------------
+Whole-molecule diversity is not enough for PROTACs. A Morgan fingerprint of
+the intact molecule is dominated by the three components together, so two
+analogues that share a warhead but differ in linker length sit far enough
+apart in Tanimoto space to land in different Butina clusters -- and the
+shared warhead then appears on both sides of the split. Measured on the
+previous butina-only split of this dataset, 80% of held-out rows reused a
+training warhead verbatim and 95% reused its generic Murcko scaffold.
+
+So on top of the diversity selection, the rows are first partitioned into
+*leak groups*: connected components of the graph that links any two rows
+sharing a component scaffold in one of --leak-cols (default: the warhead
+column). The diversity selection then only ever assigns whole leak groups to
+the held-out set, which makes component-scaffold leakage zero by
+construction -- and exact component reuse too, since two rows with the same
+component SMILES necessarily share its scaffold. For the cluster-based
+methods the leak groups are unioned with the Butina clusters, so both
+constraints hold at once; maxmin walks its diversity-ordered picks and takes
+each pick's whole group.
+
+Only the warhead is constrained by default. Constraining the E3 column too
+would collapse the dataset into a handful of groups (CRBN/VHL/IAP ligands are
+a small closed set) and make any balanced split impossible; the knob is there
+via --leak-cols, but check the printed group-size table before using it.
+Pass --no-leak-constraint to reproduce the old, unconstrained behaviour.
+
 Also reports whether the target column's distribution is similar between
 the two resulting sets (descriptive stats + a two-sample statistical test),
-and can optionally render a handful of example molecules from each set.
+how much component leakage the achieved split carries (per component column,
+at exact-SMILES / Murcko-scaffold / generic-scaffold granularity), and can
+optionally render a handful of example molecules from each set.
 
 Usage
 -----
     python isolate_heldout.py data/routes/routes_scored.csv \
         --smiles-col smiles --target-col synthesizability \
         --heldout-pct 10 --method butina --butina-cutoff 0.7 \
-        --output-dir data/routes --make-figures
+        --leak-cols wh_smiles --output-dir data/routes --make-figures
 
 Arguments:
     input_csv            Input CSV path.
@@ -52,6 +81,20 @@ Arguments:
     --adaptive-pct-tolerance
                           Max deviation (pct points) from --heldout-pct
                           allowed when picking the best cutoff (default: 3.0).
+    --leak-cols           Component-SMILES column(s) whose scaffolds must not
+                          straddle the split (default: wh_smiles). A column
+                          missing from the input CSV is skipped with a warning.
+    --leak-scaffold-mode  Granularity of the leak key: "generic" (element-
+                          agnostic Murcko, the coarsest and safest), "murcko"
+                          or "exact" (the component SMILES itself)
+                          (default: generic).
+    --no-leak-constraint  Disable the leak-group constraint entirely and select
+                          on whole-molecule diversity alone (the old behaviour).
+    --group-overshoot-slack
+                          When filling whole groups up to --heldout-pct, skip a
+                          group that would overshoot the target by more than
+                          this fraction of it (default: 0.1). Prevents one
+                          large leak group from inflating the held-out set.
     --output-dir          Output directory (default: "data/routes").
     --train-val-filename  Filename for the non-held-out split
                           (default: "routes_train_val.csv").
@@ -77,8 +120,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from rdkit import DataStructs, RDLogger
+from rdkit import Chem, DataStructs, RDLogger
 from rdkit.Chem import Draw
+from rdkit.Chem.Scaffolds.MurckoScaffold import GetScaffoldForMol, MakeScaffoldGeneric
 from rdkit.ML.Cluster import Butina
 from rdkit.SimDivFilters import rdSimDivPickers
 from scipy import stats
@@ -93,6 +137,190 @@ from retrotac.chem_utils import morgan_fp, papply, smiles_to_mol
 RDLogger.DisableLog("rdApp.*")
 
 MAX_CATEGORICAL_UNIQUE = 10
+
+#: Component columns measured in the leakage report (those absent from the input are skipped).
+#: Reporting all three, not just the constrained one, is the point -- E3 leakage is expected and
+#: fine, warhead leakage is not, and the table makes the difference visible.
+DEFAULT_COMPONENT_COLS = ["wh_smiles", "linker_smiles", "e3_smiles"]
+
+#: Leak-key granularities, coarsest first. A coarser key merges more rows into the
+#: same leak group, so it constrains the split harder (and percolates sooner).
+LEAK_SCAFFOLD_MODES = ("generic", "murcko", "exact")
+
+#: Reported in the leakage table regardless of which mode drives the grouping, so the
+#: report shows what the split still leaks at every granularity, not just the enforced one.
+LEAK_REPORT_MODES = ("exact", "murcko", "generic")
+
+
+def strip_dummy_atoms(smi: Optional[str]) -> Optional[str]:
+    """Remove PROTAC-Splitter attachment-point dummies ([*:1] / [*:2]) from a fragment SMILES.
+
+    Component SMILES come out of PROTAC-Splitter tagged with the dummy atoms marking
+    where the fragment was cut. Those are kept out of the leak key on purpose: the same
+    warhead cut at two different positions is still the same warhead, so letting the
+    dummy position split it into two leak groups would put it on both sides of the split
+    -- exactly the leak this is meant to close.
+
+    Args:
+        smi: Fragment SMILES, possibly dummy-tagged; NaN/None/unparseable tolerated.
+
+    Returns:
+        Canonical SMILES of the fragment with every dummy atom deleted, or None if
+        *smi* is missing, unparseable, or nothing is left after deletion.
+    """
+    if not isinstance(smi, str) or not smi:
+        return None
+    mol = Chem.MolFromSmiles(smi)
+    if mol is None:
+        return None
+    rw = Chem.RWMol(mol)
+    # Descending index order: RemoveAtom renumbers everything above the removed atom.
+    for idx in sorted((a.GetIdx() for a in rw.GetAtoms() if a.GetAtomicNum() == 0), reverse=True):
+        rw.RemoveAtom(idx)
+    try:
+        bare = rw.GetMol()
+        Chem.SanitizeMol(bare)
+    except Exception:  # noqa: BLE001 - a fragment we can't sanitize just gets no leak key
+        return None
+    out = Chem.MolToSmiles(bare)
+    return out or None
+
+
+def component_scaffold(smi: Optional[str], mode: str) -> Optional[str]:
+    """Compute the leak key for one component SMILES.
+
+    Args:
+        smi: Component (warhead/linker/E3) SMILES, dummy-tagged or not.
+        mode: One of LEAK_SCAFFOLD_MODES. "exact" keys on the dummy-stripped component
+            itself; "murcko" on its Bemis-Murcko scaffold; "generic" on the
+            element-agnostic version of that scaffold.
+
+    Returns:
+        The key, or None when the component is missing/unparseable -- such a row is
+        then linked to nothing and forms its own leak group.
+    """
+    bare = strip_dummy_atoms(smi)
+    if bare is None or mode == "exact":
+        return bare
+    mol = Chem.MolFromSmiles(bare)
+    if mol is None:
+        return bare
+    try:
+        core = GetScaffoldForMol(mol)
+        # Acyclic components (PEG/alkyl linkers, open-chain warheads) have an empty Murcko
+        # scaffold; falling back to the molecule keeps the key defined instead of silently
+        # merging every acyclic component into one group.
+        if core.GetNumAtoms() == 0:
+            return bare
+        if mode == "generic":
+            core = MakeScaffoldGeneric(core)
+        key = Chem.MolToSmiles(core)
+    except Exception:  # noqa: BLE001 - MakeScaffoldGeneric trips on exotic valences
+        return bare
+    return key or bare
+
+
+def leak_keys_for_column(values: pd.Series, mode: str) -> pd.Series:
+    """Map a component-SMILES column to its leak keys, computing each unique SMILES once.
+
+    Args:
+        values: Component-SMILES Series (NaN allowed).
+        mode: One of LEAK_SCAFFOLD_MODES.
+
+    Returns:
+        Series of leak keys aligned to *values*' index; None where no key could be built.
+    """
+    mapping = {smi: component_scaffold(smi, mode) for smi in values.dropna().unique()}
+    return values.map(mapping)
+
+
+def union_components(partitions: List[pd.Series]) -> np.ndarray:
+    """Label each row by the connected component of the "shares a key with" graph.
+
+    Rows sharing a value in ANY of *partitions* land in the same component, so no key
+    from any partition can straddle a component boundary. This is the union (coarser)
+    combination, not the product (finer) one: a product key over warhead and Butina
+    cluster would *increase* leakage, since one warhead paired with five linkers becomes
+    five groups that scatter across the split.
+
+    Args:
+        partitions: Per-row key Series, all on the same index. A missing key (NaN/None)
+            links its row to nothing, so that row ends up in a group of its own unless
+            another partition links it.
+
+    Returns:
+        Integer component label per row, shape [n_rows], aligned to the inputs' order.
+    """
+    n = len(partitions[0])
+    parent = np.arange(n)
+
+    def find(x: int) -> int:
+        while parent[x] != x:  # iterative + path halving: no recursion-depth limit
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return int(x)
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    for series in partitions:
+        first: Dict[object, int] = {}
+        for pos, value in enumerate(series.to_numpy()):
+            if value is None or (isinstance(value, float) and np.isnan(value)):
+                continue
+            if value in first:
+                union(first[value], pos)
+            else:
+                first[value] = pos
+    return np.array([find(i) for i in range(n)], dtype=int)
+
+
+def build_leak_groups(df: pd.DataFrame, leak_cols: List[str], mode: str) -> Tuple[Optional[pd.Series], str]:
+    """Build the per-row leak-group label from the requested component columns.
+
+    Args:
+        df: Input DataFrame.
+        leak_cols: Component-SMILES column names to constrain. Names absent from *df*
+            are skipped (reported in the returned summary).
+        mode: One of LEAK_SCAFFOLD_MODES.
+
+    Returns:
+        ``(labels, summary)``: a per-row integer leak-group label Series (None when no
+        requested column exists, i.e. nothing to constrain), and a human-readable
+        summary of the grouping including the group-size distribution -- read it before
+        trusting the split, since a group larger than the held-out target makes the
+        target unreachable.
+    """
+    present = [c for c in leak_cols if c in df.columns]
+    missing = [c for c in leak_cols if c not in df.columns]
+    lines = []
+    for col in missing:
+        lines.append(f"  WARNING: --leak-cols column '{col}' not in the input CSV; not constrained.")
+    if not present:
+        lines.append("  No leak-constraint column available; selecting on whole-molecule diversity alone.")
+        return None, "\n".join(lines)
+
+    keys = []
+    for col in present:
+        key = leak_keys_for_column(df[col], mode)
+        n_missing = int(key.isna().sum())
+        lines.append(
+            f"  '{col}' -> {key.nunique()} unique {mode} keys over {len(df) - n_missing} rows"
+            + (f"; {n_missing} rows have no key and are left unconstrained" if n_missing else "")
+        )
+        keys.append(key)
+
+    labels = pd.Series(union_components(keys), index=df.index)
+    sizes = labels.value_counts()
+    lines.append(
+        f"  Leak groups: {len(sizes)} components; sizes min={sizes.min()} median={int(sizes.median())} "
+        f"max={sizes.max()} ({100.0 * sizes.max() / len(df):.2f}% of rows); "
+        f"{int((sizes == 1).sum())} singletons."
+    )
+    return labels, "\n".join(lines)
+
 
 def evaluate_clusters(
     X: np.ndarray, clusters: np.ndarray, dist_matrix: Optional[np.ndarray] = None
@@ -229,6 +457,34 @@ def parse_args() -> argparse.Namespace:
         help="Max deviation, in percentage points, from --heldout-pct allowed when picking the "
         "best cutoff with --method adaptive (default: 3.0).",
     )
+    p.add_argument(
+        "--leak-cols",
+        type=str,
+        nargs="*",
+        default=["wh_smiles"],
+        help="Component-SMILES column(s) whose scaffolds must not straddle the split "
+        "(default: wh_smiles). Pass none to disable, same as --no-leak-constraint.",
+    )
+    p.add_argument(
+        "--leak-scaffold-mode",
+        type=str,
+        choices=list(LEAK_SCAFFOLD_MODES),
+        default="generic",
+        help="Granularity of the leak key: generic (element-agnostic Murcko, coarsest), "
+        "murcko, or exact (the component SMILES itself) (default: generic).",
+    )
+    p.add_argument(
+        "--no-leak-constraint",
+        action="store_true",
+        help="Select on whole-molecule diversity alone, ignoring --leak-cols (old behaviour).",
+    )
+    p.add_argument(
+        "--group-overshoot-slack",
+        type=float,
+        default=0.1,
+        help="Skip a group that would overshoot the held-out target by more than this "
+        "fraction of it (default: 0.1).",
+    )
     p.add_argument("--output-dir", type=str, default="data/routes", help="Output directory.")
     p.add_argument(
         "--train-val-filename", type=str, default="routes_train_val.csv", help="Non-held-out split filename."
@@ -246,24 +502,54 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def pick_heldout_indices_maxmin(fps: List, pct: float, seed: int) -> List[int]:
+def pick_heldout_indices_maxmin(
+    fps: List, pct: float, seed: int, leak_groups: Optional[pd.Series] = None, slack: float = 0.1
+) -> List[int]:
     """Select the most chemically diverse subset of fingerprints via MaxMinPicker.
+
+    With *leak_groups*, MaxMin still sets the order -- its picks are walked in
+    diversity order -- but each pick drags in its whole leak group, so no constrained
+    component scaffold crosses the split. The achieved size then only approximates
+    *pct*, as with the cluster-based methods.
 
     Args:
         fps: RDKit ``ExplicitBitVect`` Morgan fingerprints, one per row.
         pct: Percentage (0-100) of rows to select.
         seed: Random seed for the picker's first choice.
+        leak_groups: Optional per-row leak-group label (see ``build_leak_groups``).
+            None selects individual molecules, ignoring component leakage.
+        slack: Fraction of the target a single group may overshoot it by; see
+            ``_fill_groups_to_target``.
 
     Returns:
-        Row indices (into *fps*) of the selected, maximally diverse subset.
+        Row indices (into *fps*) of the selected subset.
     """
     n = len(fps)
     pick_size = round(n * pct / 100.0)
     if pick_size < 1 or pick_size >= n:
         raise ValueError(f"--heldout-pct={pct} yields pick_size={pick_size} for n={n}; must be in [1, {n - 1}].")
     picker = rdSimDivPickers.MaxMinPicker()
-    picked = picker.LazyBitVectorPick(fps, n, pick_size, seed=seed)
-    return list(picked)
+    if leak_groups is None:
+        picked = picker.LazyBitVectorPick(fps, n, pick_size, seed=seed)
+        return list(picked)
+
+    # Pick every row so the diversity ordering extends far enough to fill the target even
+    # when early picks' groups are small; the fill below stops as soon as it can.
+    members = _labels_to_groups(leak_groups.to_numpy())
+    group_of = {idx: gid for gid, idxs in enumerate(members) for idx in idxs}
+    # Each group enters the order at its most-diverse member's rank, so the fill still
+    # walks groups in MaxMin's diversity order.
+    group_order: List[int] = []
+    seen: set = set()
+    for row in picker.LazyBitVectorPick(fps, n, n, seed=seed):
+        gid = group_of[row]
+        if gid not in seen:
+            seen.add(gid)
+            group_order.append(gid)
+
+    selected = _fill_groups_to_target(members, pick_size, seed, slack, order=group_order)
+    print(f"  Achieved held-out size: {len(selected)} rows ({100.0 * len(selected) / n:.2f}%, target was {pct}%).")
+    return selected
 
 
 def _pairwise_tanimoto_condensed(fps: List) -> array:
@@ -303,26 +589,103 @@ def _clusters_to_labels(clusters: Tuple[Tuple[int, ...], ...], n: int) -> np.nda
     return labels
 
 
-def _fill_clusters_to_target(clusters: Tuple[Tuple[int, ...], ...], target: int, seed: int) -> List[int]:
-    """Greedily assign whole, seed-shuffled clusters to a selection until *target* size is reached.
+def _labels_to_groups(labels: np.ndarray) -> List[List[int]]:
+    """Invert a per-row group-label array into a list of row-index lists.
+
+    Args:
+        labels: Per-row group label, shape [n_rows]; labels need not be contiguous.
+
+    Returns:
+        One list of row indices per distinct label, in first-appearance order.
+    """
+    groups: Dict[int, List[int]] = {}
+    for pos, label in enumerate(labels):
+        groups.setdefault(int(label), []).append(pos)
+    return list(groups.values())
+
+
+def _fill_groups_to_target(
+    groups: List[List[int]],
+    target: int,
+    seed: int,
+    slack: float = 0.1,
+    order: Optional[List[int]] = None,
+) -> List[int]:
+    """Greedily assign whole groups to a selection, in *order*, until *target* is reached.
+
+    Groups are never split, which is what keeps near-duplicates (Butina) and shared
+    component scaffolds (leak groups) off both sides of the split. A group that would
+    overshoot *target* by more than ``slack * target`` is skipped rather than taken,
+    so one large leak group cannot inflate the held-out set past the requested size --
+    without it, a single 900-row warhead group drawn early lands a 10% target at 15%,
+    or worse, at whatever that one group happens to be.
+
+    Args:
+        groups: Row-index lists, one per group.
+        target: Desired selection size, in rows.
+        seed: Random seed for shuffling group order; unused when *order* is given.
+        slack: Fraction of *target* a single group may overshoot it by.
+        order: Explicit group order to consider, for a caller that already has a
+            meaningful one (maxmin's diversity ordering). Defaults to a seeded shuffle,
+            which is what the cluster-based methods want.
+
+    Returns:
+        Row indices of the selected rows (whole groups only). Empty only if *groups* is;
+        when every group on its own exceeds the limit, the one closest to *target* is
+        taken rather than returning nothing.
+    """
+    if not groups:
+        return []
+    if order is None:
+        order = list(np.random.default_rng(seed).permutation(len(groups)))
+    selected: List[int] = []
+    limit = target * (1.0 + slack)
+    for i in order:
+        if len(selected) + len(groups[i]) > limit:
+            continue  # a later, smaller group may still fit
+        selected.extend(groups[i])
+        if len(selected) >= target:
+            break
+    if not selected:
+        # Every group alone busts the limit. Overshooting is then unavoidable, so overshoot
+        # by as little as possible instead of by whichever group the shuffle drew first.
+        closest = min(range(len(groups)), key=lambda i: (abs(len(groups[i]) - target), i))
+        selected = list(groups[closest])
+    return selected
+
+
+def _fill_clusters_to_target(
+    clusters: Tuple[Tuple[int, ...], ...],
+    target: int,
+    seed: int,
+    leak_groups: Optional[pd.Series] = None,
+    slack: float = 0.1,
+    n: Optional[int] = None,
+) -> List[int]:
+    """Fill the held-out set with whole Butina clusters, optionally unioned with leak groups.
+
+    With *leak_groups*, the selection unit is a connected component of "same Butina
+    cluster OR same constrained component scaffold" rather than a bare Butina cluster,
+    so both constraints hold simultaneously.
 
     Args:
         clusters: Output of ``Butina.ClusterData``: a tuple of tuples of row indices.
         target: Desired selection size, in rows.
-        seed: Random seed for shuffling cluster order.
+        seed: Random seed for shuffling group order.
+        leak_groups: Optional per-row leak-group label (see ``build_leak_groups``).
+        slack: Fraction of *target* a single group may overshoot it by.
+        n: Total row count; required when *leak_groups* is given, to map clusters to
+            per-row labels.
 
     Returns:
-        Row indices of the selected rows (whole clusters only); size is >= target
-        unless every cluster was exhausted first.
+        Row indices of the selected rows (whole groups only); size is >= target unless
+        every group was exhausted or skipped first.
     """
-    rng = np.random.default_rng(seed)
-    order = rng.permutation(len(clusters))
-    selected: List[int] = []
-    for i in order:
-        selected.extend(clusters[i])
-        if len(selected) >= target:
-            break
-    return selected
+    if leak_groups is None:
+        return _fill_groups_to_target([list(c) for c in clusters], target, seed, slack)
+    cluster_labels = pd.Series(_clusters_to_labels(clusters, n), index=leak_groups.index)
+    merged = union_components([cluster_labels, leak_groups])
+    return _fill_groups_to_target(_labels_to_groups(merged), target, seed, slack)
 
 
 def _fps_to_dense(fps: List) -> np.ndarray:
@@ -343,23 +706,34 @@ def _fps_to_dense(fps: List) -> np.ndarray:
     return out
 
 
-def pick_heldout_indices_butina(fps: List, pct: float, cutoff: float, seed: int) -> List[int]:
+def pick_heldout_indices_butina(
+    fps: List,
+    pct: float,
+    cutoff: float,
+    seed: int,
+    leak_groups: Optional[pd.Series] = None,
+    slack: float = 0.1,
+) -> List[int]:
     """Select a held-out set as whole Butina clusters, targeting *pct* of rows.
 
     Clusters all molecules at Tanimoto distance <= *cutoff* (rdkit.ML.Cluster.Butina),
-    then shuffles the resulting clusters (seeded) and greedily assigns whole
-    clusters to the held-out set until its size reaches *pct*. Clusters are never
-    split, so near-duplicate molecules never end up on both sides of the split --
-    the achieved size only approximates *pct* as a result.
+    then shuffles the resulting groups (seeded) and greedily assigns whole groups to the
+    held-out set until its size reaches *pct*. Groups are never split, so near-duplicate
+    molecules never end up on both sides of the split -- the achieved size only
+    approximates *pct* as a result. With *leak_groups*, the group is the union of the
+    Butina cluster and the constrained component scaffolds, so shared warheads don't
+    straddle the split either.
 
     Args:
         fps: RDKit ``ExplicitBitVect`` Morgan fingerprints, one per row.
         pct: Target percentage (0-100) of rows to select.
         cutoff: Tanimoto distance threshold for cluster membership.
         seed: Random seed for shuffling cluster order.
+        leak_groups: Optional per-row leak-group label (see ``build_leak_groups``).
+        slack: Fraction of the target a single group may overshoot it by.
 
     Returns:
-        Row indices (into *fps*) of the selected rows (whole clusters only).
+        Row indices (into *fps*) of the selected rows (whole groups only).
     """
     n = len(fps)
     # Whole-cluster assignment below only approximates this.
@@ -372,8 +746,8 @@ def pick_heldout_indices_butina(fps: List, pct: float, cutoff: float, seed: int)
     clusters = Butina.ClusterData(dists, n, cutoff, isDistData=True)
     print(f"  Butina clustering (cutoff={cutoff}) produced {len(clusters)} clusters from {n} molecules.")
 
-    # Whole clusters only, so near-duplicates never split across train/test.
-    selected = _fill_clusters_to_target(clusters, target, seed)
+    # Whole groups only, so near-duplicates (and shared warheads) never split across train/test.
+    selected = _fill_clusters_to_target(clusters, target, seed, leak_groups, slack, n)
     print(f"  Achieved held-out size: {len(selected)} rows ({100.0 * len(selected) / n:.2f}%, target was {pct}%).")
     return selected
 
@@ -387,6 +761,8 @@ def pick_heldout_indices_adaptive(
     max_cutoff: float,
     step: float,
     pct_tolerance: float,
+    leak_groups: Optional[pd.Series] = None,
+    slack: float = 0.1,
 ) -> Tuple[List[int], float, pd.DataFrame]:
     """Sweep Butina cutoffs and pick the one balancing cluster quality against --heldout-pct.
 
@@ -411,6 +787,10 @@ def pick_heldout_indices_adaptive(
         max_cutoff: Largest Tanimoto distance threshold to try.
         step: Increment between swept thresholds.
         pct_tolerance: Max allowed deviation (percentage points) from *pct*.
+        leak_groups: Optional per-row leak-group label (see ``build_leak_groups``), unioned
+            with every cutoff's clusters before the fill. Note this shifts the achieved size
+            at every cutoff, so the size-tolerance filter below sees constrained sizes.
+        slack: Fraction of the target a single group may overshoot it by.
 
     Returns:
         ``(selected_indices, chosen_cutoff, metrics_df)``: the held-out row indices at the
@@ -437,7 +817,7 @@ def pick_heldout_indices_adaptive(
         # Tanimoto silhouette via dist_matrix; X only feeds DB/CH (no precomputed option there).
         metrics = evaluate_clusters(X, labels, dist_matrix=dist_matrix)
         # Same greedy fill as pick_heldout_indices_butina, for a comparable achieved_pct.
-        selected = _fill_clusters_to_target(clusters, target, seed)
+        selected = _fill_clusters_to_target(clusters, target, seed, leak_groups, slack, n)
         achieved_pct = 100.0 * len(selected) / n
         selections[cutoff] = selected
         rows.append({"cutoff": cutoff, "achieved_pct": achieved_pct, **metrics})
@@ -536,6 +916,81 @@ def describe_distribution(train_val: pd.Series, test: pd.Series, target_col: str
     verdict = "similar" if p_value >= 0.05 else "significantly different"
     lines.append(f"-> p-value {'>=' if p_value >= 0.05 else '<'} 0.05: distributions look {verdict} (alpha=0.05).")
     return "\n".join(lines)
+
+
+def describe_component_leakage(
+    train_val: pd.DataFrame,
+    test: pd.DataFrame,
+    component_cols: List[str],
+    enforced_cols: List[str],
+    enforced_mode: Optional[str],
+) -> Tuple[str, pd.DataFrame]:
+    """Measure how much of the held-out set's component chemistry also occurs in training.
+
+    For every component column and every granularity in ``LEAK_REPORT_MODES``, reports the
+    fraction of held-out rows whose component key also appears somewhere in train_val. The
+    enforced column/mode should read 0.00% by construction; the other rows of the table say
+    what the split still leaks (E3 ligands always will -- there are only a handful in use).
+
+    Args:
+        train_val: Non-held-out split.
+        test: Held-out split.
+        component_cols: Component-SMILES columns to measure (those present in both frames).
+        enforced_cols: Columns the split actually constrained, flagged in the table.
+        enforced_mode: The granularity constrained, or None if the constraint was off.
+
+    Returns:
+        ``(report, table)``: the human-readable report and the same numbers as a DataFrame
+        (one row per column x granularity), for writing alongside the split.
+    """
+    present = [c for c in component_cols if c in train_val.columns and c in test.columns]
+    if not present:
+        return "=== Component leakage: no component columns in the input; nothing measured. ===", pd.DataFrame()
+
+    rows = []
+    for col in present:
+        # One key per unique SMILES across both splits, reused for every granularity.
+        universe = pd.concat([train_val[col], test[col]]).dropna().unique()
+        for mode in LEAK_REPORT_MODES:
+            mapping = {smi: component_scaffold(smi, mode) for smi in universe}
+            train_keys = set(train_val[col].map(mapping).dropna())
+            test_keys = test[col].map(mapping)
+            keyed = test_keys.notna()
+            n_keyed = int(keyed.sum())
+            n_leak = int(test_keys[keyed].isin(train_keys).sum())
+            # Row-level and key-level leakage differ: one reused warhead shared by 50 held-out
+            # rows is 1 leaking key but 50 leaking rows. Both matter, so report both.
+            uniq = test_keys[keyed].unique()
+            n_leak_keys = int(pd.Series(uniq).isin(train_keys).sum())
+            rows.append(
+                {
+                    "component_col": col,
+                    "granularity": mode,
+                    "enforced": col in enforced_cols and mode == enforced_mode,
+                    "test_rows_with_key": n_keyed,
+                    "leaking_rows": n_leak,
+                    "leaking_row_pct": round(100.0 * n_leak / n_keyed, 2) if n_keyed else float("nan"),
+                    "test_unique_keys": len(uniq),
+                    "leaking_keys": n_leak_keys,
+                    "leaking_key_pct": round(100.0 * n_leak_keys / len(uniq), 2) if len(uniq) else float("nan"),
+                }
+            )
+
+    table = pd.DataFrame(rows)
+    shown = table.copy()
+    shown["enforced"] = np.where(shown["enforced"], "<- enforced", "")
+    lines = [
+        "=== Component leakage: held-out rows whose component chemistry also occurs in train_val ===",
+        tabulate(shown, headers="keys", tablefmt="github", showindex=False),
+    ]
+    if enforced_mode is None:
+        lines.append("\nNo leak constraint was applied (--no-leak-constraint or empty --leak-cols).")
+    else:
+        lines.append(
+            f"\nEnforced: {enforced_mode} scaffold of {', '.join(enforced_cols)} -- 0.00% by construction. "
+            "A coarser granularity than the enforced one can still leak; finer ones cannot."
+        )
+    return "\n".join(lines), table
 
 
 def plot_target_overlap(train_val: pd.Series, test: pd.Series, target_col: str, out_path: Path) -> None:
@@ -688,15 +1143,32 @@ def main() -> None:
     # Drives every selection method below, each consuming it differently.
     df["_fp"] = papply(df["_mol"], morgan_fp, desc="Computing Morgan fingerprints")
 
+    # Whole-molecule diversity alone leaves shared components on both sides of the split
+    # (see the module docstring); this is the partition the selection is not allowed to break.
+    leak_cols = [] if args.no_leak_constraint else list(args.leak_cols or [])
+    if leak_cols:
+        print(f"Building leak groups on {leak_cols} ({args.leak_scaffold_mode} scaffold) …")
+        leak_groups, leak_summary = build_leak_groups(df, leak_cols, args.leak_scaffold_mode)
+        print(leak_summary)
+        if leak_groups is None:
+            leak_cols = []
+    else:
+        leak_groups = None
+        print("Leak constraint disabled; selecting on whole-molecule diversity alone.")
+    enforced_mode = args.leak_scaffold_mode if leak_groups is not None else None
+
     print(f"Picking the held-out set via {args.method} (target {args.heldout_pct}%, seed={args.seed}) …")
     # Only --method adaptive populates these; gates the diagnostic CSV/plot below.
     metrics_df = None
     chosen_cutoff = None
     if args.method == "maxmin":
-        heldout_idx = pick_heldout_indices_maxmin(df["_fp"].tolist(), args.heldout_pct, args.seed)
+        heldout_idx = pick_heldout_indices_maxmin(
+            df["_fp"].tolist(), args.heldout_pct, args.seed, leak_groups, args.group_overshoot_slack
+        )
     elif args.method == "butina":
         heldout_idx = pick_heldout_indices_butina(
-            df["_fp"].tolist(), args.heldout_pct, args.butina_cutoff, args.seed
+            df["_fp"].tolist(), args.heldout_pct, args.butina_cutoff, args.seed,
+            leak_groups, args.group_overshoot_slack,
         )
     else:
         # Only adaptive needs this dense bit-matrix, for Davies-Bouldin/Calinski-Harabasz.
@@ -704,7 +1176,7 @@ def main() -> None:
         heldout_idx, chosen_cutoff, metrics_df = pick_heldout_indices_adaptive(
             df["_fp"].tolist(), X, args.heldout_pct, args.seed,
             args.adaptive_min_cutoff, args.adaptive_max_cutoff, args.adaptive_step,
-            args.adaptive_pct_tolerance,
+            args.adaptive_pct_tolerance, leak_groups, args.group_overshoot_slack,
         )
         metrics_path = out_dir / "adaptive_cluster_metrics.csv"
         metrics_df.to_csv(metrics_path, index=False)
@@ -728,8 +1200,31 @@ def main() -> None:
     # Sanity-check: a diverse split is only useful if the target distribution isn't wildly different.
     report = describe_distribution(train_val_df[args.target_col], test_df[args.target_col], args.target_col)
     print("\n" + report)
+
+    # The point of the leak constraint: show what the achieved split actually leaks, so a
+    # regression here is visible in the report rather than only in downstream metrics.
+    leak_report, leak_table = describe_component_leakage(
+        train_val_df, test_df, DEFAULT_COMPONENT_COLS, leak_cols, enforced_mode
+    )
+    print("\n" + leak_report)
+    if not leak_table.empty:
+        leak_table_path = out_dir / "heldout_component_leakage.csv"
+        leak_table.to_csv(leak_table_path, index=False)
+        print(f"Saved → {leak_table_path}")
+
     report_path = out_dir / "heldout_split_report.txt"
-    report_path.write_text(report + "\n")
+    header = (
+        f"Input: {args.input_csv}\n"
+        f"Method: {args.method}"
+        + (f" (cutoff={args.butina_cutoff})" if args.method == "butina" else "")
+        + (f" (chosen cutoff={chosen_cutoff})" if chosen_cutoff is not None else "")
+        + f", seed={args.seed}, target held-out={args.heldout_pct}%\n"
+        f"Leak constraint: "
+        + (f"{enforced_mode} scaffold of {', '.join(leak_cols)}" if enforced_mode else "none")
+        + f"\nSizes: train_val={len(train_val_df)}, test={len(test_df)} "
+        f"({100.0 * len(test_df) / len(df):.2f}%)\n"
+    )
+    report_path.write_text(header + "\n" + report + "\n\n" + leak_report + "\n")
     print(f"\nSaved → {report_path}")
 
     # Diagnostic/visual only; the CSVs above are already written regardless.
