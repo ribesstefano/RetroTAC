@@ -3,6 +3,11 @@
 RetroTAC predicts the synthesizability of a PROTAC directly from its SMILES string, without
 calling a retrosynthesis planner at inference time.
 
+> [!WARNING]
+> The repository is under active development. The paper's results are reproducible from the
+> released archives, but the code in `main` may drift from the published version. See [reproducibility](#-reproducibility) for details.
+> Better models and more complete documentation are coming soon!
+
 ## 🔭 Overview
 
 PROTACs are large by construction — a target-binding warhead and an E3-ligase ligand joined by a
