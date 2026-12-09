@@ -12,12 +12,12 @@ The random seed picks *which* matching route to show, not whether one
 exists -- reseed to page through different examples of roughly the same
 shape. --min-score/--max-score additionally filter on the same structural
 synthesizability score shown on the tree plot's target label (see
-`route_tree_score.compute_metrics`), and --exclude-rows skips row indices
+`route_tree_score.score_route`), and --exclude-rows skips row indices
 already sampled in an earlier run (so a later call can pick fresh examples
 without duplicating a previous batch).
 
-Reuses `retro_scores/route_scores/route_tree_score.py`'s `parse_route`/
-`RouteTree` for all route-dict parsing (see that module's docstring for the
+Reuses `retro_scores/route_scores/route_tree_score.py`'s `parse_route` for
+all route-dict parsing (see that module's docstring for the
 `{depth: [['P => R1.R2', label]], ...}` format); no parsing logic is
 duplicated here.
 
@@ -40,16 +40,24 @@ import ast
 import random
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_PROJECT_ROOT / "retro_scores"))
 
-from route_scores.route_tree_score import RouteTree, ScoringConfig, compute_metrics, parse_route, score_route  # noqa: E402
+from route_scores.route_tree_score import (  # noqa: E402
+    NEUTRAL_BALANCE,
+    fragment_balance,
+    parse_route,
+    route_depth,
+    route_score,
+    score_route,
+)
 
-Candidate = Tuple[int, RouteTree]
+# A parsed route tree is the plain dict returned by parse_route.
+Candidate = Tuple[int, Dict[str, Any]]
 
 
 def parse_route_cell(raw: object) -> Dict:
@@ -75,7 +83,7 @@ def parse_route_cell(raw: object) -> Dict:
 def load_resolved_candidates(
     df: pd.DataFrame, route_col: str = "route", resolved_col: str = "resolved"
 ) -> List[Candidate]:
-    """Parse every resolved, non-empty route in *df* into a RouteTree.
+    """Parse every resolved, non-empty route in *df* into a route tree.
 
     Rows that are unresolved, have an empty/unparseable route (including the
     "purchasable as-is" case: resolved with no route to draw), or whose route
@@ -87,7 +95,7 @@ def load_resolved_candidates(
         resolved_col: Boolean-ish column gating candidacy.
 
     Returns:
-        ``(row_index, RouteTree)`` pairs, preserving df's original index.
+        ``(row_index, tree)`` pairs, preserving df's original index.
     """
     resolved_mask = df[resolved_col].astype(str).str.strip().str.lower().eq("true")
     candidates: List[Candidate] = []
@@ -96,7 +104,7 @@ def load_resolved_candidates(
         if not route:
             continue
         tree = parse_route(route)
-        if tree.target is None:
+        if tree["target"] is None:
             continue
         candidates.append((idx, tree))
     return candidates
@@ -112,31 +120,34 @@ def filter_by_shape(
     """Keep only candidates whose step count and leaf count both fall in range (inclusive)."""
     kept: List[Candidate] = []
     for idx, tree in candidates:
-        n_steps = len(tree.reactions)
-        n_leaves = len(tree.leaves)
+        n_steps = len(tree["steps"])
+        n_leaves = len(tree["leaves"])
         if min_steps <= n_steps <= max_steps and min_leaves <= n_leaves <= max_leaves:
             kept.append((idx, tree))
     return kept
 
 
+def tree_score(tree: Dict[str, Any]) -> float:
+    """Route score S(D, B) of an already-parsed tree.
+
+    Every candidate here is a resolved, non-empty route (see
+    :func:`load_resolved_candidates`), so this is the same number
+    ``score_route(True, route)["synthesizability"]`` returns for the row,
+    computed from the parsed tree instead of re-parsing the route dict.
+    """
+    balance, _n_pairs = fragment_balance(tree)
+    return route_score(route_depth(tree), NEUTRAL_BALANCE if balance is None else balance)
+
+
 def filter_by_score(
     candidates: Sequence[Candidate],
-    config: ScoringConfig,
     min_score: Optional[float],
     max_score: Optional[float],
 ) -> List[Candidate]:
-    """Keep only candidates whose structural synthesizability score falls in [min_score, max_score].
-
-    Every candidate here is already a resolved, non-empty-route tree (see
-    :func:`load_resolved_candidates`), so its score is always the structural
-    score from :func:`compute_metrics` -- the same quantity
-    ``score_route(True, route, config).synthesizability`` would return for
-    these rows, computed directly from the already-parsed tree instead of
-    re-parsing the route dict.
+    """Keep only candidates whose route score falls in [min_score, max_score].
 
     Args:
-        candidates: ``(row_index, RouteTree)`` pairs.
-        config: Scoring config (see ``config/route_scoring.yaml``).
+        candidates: ``(row_index, tree)`` pairs.
         min_score: Inclusive lower bound, or None for no lower bound.
         max_score: Inclusive upper bound, or None for no upper bound.
 
@@ -145,7 +156,7 @@ def filter_by_score(
     """
     kept: List[Candidate] = []
     for idx, tree in candidates:
-        score = compute_metrics(tree, config).structural_score
+        score = tree_score(tree)
         if min_score is not None and score < min_score:
             continue
         if max_score is not None and score > max_score:
@@ -160,10 +171,10 @@ def pick_examples(candidates: Sequence[Candidate], seed: int, n_examples: int) -
     return random.Random(seed).sample(list(candidates), k)
 
 
-def build_children_map(tree: RouteTree) -> Dict[str, List[str]]:
+def build_children_map(tree: Dict[str, Any]) -> Dict[str, List[str]]:
     """Map each product SMILES to the reactants its reaction disconnects it into."""
     children_of: Dict[str, List[str]] = {}
-    for product, reactants, _label, _depth in tree.reactions:
+    for product, reactants in tree["steps"]:
         children_of.setdefault(product, list(reactants))
     return children_of
 
@@ -310,21 +321,21 @@ _LEAF_STYLE = {"edgecolor": "#4CAF50", "linewidth": 4.8, "linestyle": "dashed", 
 _INTERMEDIATE_STYLE = {"edgecolor": "#999999", "linewidth": 3.0, "linestyle": "solid", "label": None}
 
 
-def _node_style(smiles: str, tree: RouteTree) -> Dict[str, object]:
-    if smiles == tree.target:
+def _node_style(smiles: str, tree: Dict[str, Any]) -> Dict[str, object]:
+    if smiles == tree["target"]:
         return _TARGET_STYLE
-    if smiles in tree.leaves:
+    if smiles in tree["leaves"]:
         return _LEAF_STYLE
     return _INTERMEDIATE_STYLE
 
 
 def format_target_label(score: float) -> str:
-    """Format the target box's label, e.g. ``"TARGET - SCORE: 0.8"``."""
-    return f"TARGET - SCORE: {score:.1f}"
+    """Format the target box's label, e.g. ``"TARGET - SCORE: 0.283"``."""
+    return f"TARGET - SCORE: {score:.3f}"
 
 
 def plot_route_tree(
-    tree: RouteTree,
+    tree: Dict[str, Any],
     output_path: Path,
     score: float,
     bond_px: int = 28,
@@ -371,7 +382,7 @@ def plot_route_tree(
     from rdkit import Chem
 
     children_of = build_children_map(tree)
-    grid = compute_layout(tree.target, children_of)  # raw grid: x in {0,1,2,...}; y in leaf-row units
+    grid = compute_layout(tree["target"], children_of)  # raw grid: x in {0,1,2,...}; y in leaf-row units
 
     # Render every node once, at one shared pixels-per-bond scale (falls back
     # to a small placeholder image for a SMILES RDKit can't parse -- the
@@ -474,7 +485,7 @@ def plot_route_tree(
             # whole tree, so a fixed fraction of it would sit too far below
             # any node shorter than that.
             img_h_in = (node_images[smiles].height if smiles in node_images else fallback_h) / POINTS_PER_INCH
-            label_text = format_target_label(score) if smiles == tree.target else style["label"]
+            label_text = format_target_label(score) if smiles == tree["target"] else style["label"]
             ax.annotate(
                 label_text, (x, y + img_h_in / 2 + 0.24), ha="center", va="top",
                 fontsize=50, fontweight="bold", color=style["edgecolor"], zorder=4, annotation_clip=False, # Original: fontsize=7.5
@@ -539,10 +550,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--route-col", type=str, default="route", help="Route-dict column name.")
     parser.add_argument("--resolved-col", type=str, default="resolved", help="Solvability-flag column name.")
-    parser.add_argument(
-        "--scoring-config", type=str, default="config/route_scoring.yaml",
-        help="YAML config for the structural score shown on the target label (see route_tree_score.py).",
-    )
     return parser.parse_args(argv)
 
 
@@ -570,13 +577,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "No route matches that window -- widen --min-steps/--max-steps/--min-leaves/--max-leaves."
         )
 
-    # Loaded eagerly whenever a score filter is set (needed to compute the
-    # filter itself), not just lazily for --plot's target label.
-    need_scoring_config = args.plot or args.min_score is not None or args.max_score is not None
-    scoring_config = ScoringConfig.from_yaml(args.scoring_config) if need_scoring_config else None
-
     if args.min_score is not None or args.max_score is not None:
-        scored = filter_by_score(shaped, scoring_config, args.min_score, args.max_score)
+        scored = filter_by_score(shaped, args.min_score, args.max_score)
         print(
             f"{len(scored)} of those fall inside score bounds "
             f"[{args.min_score if args.min_score is not None else '-inf'}, "
@@ -592,12 +594,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     for rank, (row_index, tree) in enumerate(picked):
         stem = f"example_{rank:02d}_row{row_index}"
-        leaves = sorted(tree.leaves)
-        csv_path = write_route_csv(output_dir / f"{stem}.csv", tree.target, leaves)
-        print(f"[{stem}] {len(tree.reactions)} steps, {len(leaves)} building blocks -> {csv_path}")
+        leaves = sorted(tree["leaves"])
+        csv_path = write_route_csv(output_dir / f"{stem}.csv", tree["target"], leaves)
+        print(f"[{stem}] {len(tree['steps'])} steps, {len(leaves)} building blocks -> {csv_path}")
         if args.plot:
             route = parse_route_cell(df.loc[row_index, args.route_col])
-            score = score_route(True, route, scoring_config).synthesizability
+            score = score_route(True, route)["synthesizability"]
             png_path = plot_route_tree(tree, output_dir / f"{stem}_tree.png", score=score)
             print(f"[{stem}] tree plot -> {png_path}")
 

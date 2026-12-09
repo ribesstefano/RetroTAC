@@ -85,7 +85,7 @@ class LoadResolvedCandidatesTests(unittest.TestCase):
 
         candidates = load_resolved_candidates(df, route_col="route", resolved_col="resolved")
 
-        targets = sorted(tree.target for _idx, tree in candidates)
+        targets = sorted(tree["target"] for _idx, tree in candidates)
         self.assertEqual(targets, ["T1", "T4"])
 
     def test_skips_a_blank_route_cell_instead_of_raising(self) -> None:
@@ -115,7 +115,7 @@ class FilterByShapeTests(unittest.TestCase):
 
         kept = filter_by_shape(candidates, min_steps=2, max_steps=4, min_leaves=2, max_leaves=4)
 
-        targets = [tree.target for _idx, tree in kept]
+        targets = [tree["target"] for _idx, tree in kept]
         self.assertEqual(targets, ["T2"])
 
 
@@ -153,7 +153,7 @@ class ComputeLayoutTests(unittest.TestCase):
         tree = parse_route(_SHAPED_ROUTE)
         children_of = build_children_map(tree)
 
-        positions = compute_layout(tree.target, children_of)
+        positions = compute_layout(tree["target"], children_of)
 
         xs = {node: xy[0] for node, xy in positions.items()}
         self.assertEqual(xs, {"T": 0, "A": 1, "BB": 1, "B": 2, "C": 3, "D": 3})
@@ -162,7 +162,7 @@ class ComputeLayoutTests(unittest.TestCase):
         tree = parse_route(_SHAPED_ROUTE)
         children_of = build_children_map(tree)
 
-        positions = compute_layout(tree.target, children_of)
+        positions = compute_layout(tree["target"], children_of)
         y = {node: xy[1] for node, xy in positions.items()}
 
         # A chains to a single child (B): a 1-child internal node keeps that
@@ -251,11 +251,18 @@ class RenderMoleculeImageTests(unittest.TestCase):
 
 
 class FormatTargetLabelTests(unittest.TestCase):
-    def test_rounds_score_to_one_decimal(self) -> None:
-        self.assertEqual(format_target_label(0.846), "TARGET - SCORE: 0.8")
+    # Three decimals, not one: S(D, B) lives in the band (1/(D+1), 1/D], which is
+    # only 0.083 wide by depth 3, so one decimal would print every depth-3 route
+    # as "0.3" and collapse depths 10 and 11 onto the same "0.1".
+    def test_rounds_score_to_three_decimals(self) -> None:
+        self.assertEqual(format_target_label(0.8462), "TARGET - SCORE: 0.846")
 
-    def test_keeps_a_whole_score_at_one_decimal(self) -> None:
-        self.assertEqual(format_target_label(1.0), "TARGET - SCORE: 1.0")
+    def test_pads_a_whole_score_to_three_decimals(self) -> None:
+        self.assertEqual(format_target_label(1.0), "TARGET - SCORE: 1.000")
+
+    def test_keeps_adjacent_depth_bands_distinguishable(self) -> None:
+        # Depth 3 at B=1 and depth 4 at B=0 are adjacent across a band edge.
+        self.assertNotEqual(format_target_label(1 / 3), format_target_label(1 / 4))
 
 
 class PlotRouteTreeTests(unittest.TestCase):

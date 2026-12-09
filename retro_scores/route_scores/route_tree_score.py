@@ -1,577 +1,748 @@
 """
 retro_scores/route_scores/route_tree_score.py
 =============================================
-Tiered synthesizability scoring from a single retrosynthesis route tree.
+Route extraction and synthesizability scoring from a single retrosynthesis route
+tree.
 
-Two things happen here:
+Score
+-----
+::
 
-1. Gating on (``resolved`` x route-emptiness) into four tiers::
+    S(D, B) = 1 / (D + 1 - B)
 
-       resolved=True,  route={}        -> purchasable as-is  -> ceiling
-       resolved=True,  route=non-empty -> fully solved       -> structural composite
-       resolved=False, route=non-empty -> route found, leaves not in stock -> capped
-       resolved=False, route={}        -> unsolved           -> floor
+``D``
+    Route depth: the longest linear sequence, counted in reactions, along the
+    critical path from the target down to a building block. Minimum 1.
+``B``
+    Fragment balance in [0, 1]: the harmonic mean of the min/max heavy-atom
+    ratios taken over every pair of reactants of every step that joins two or
+    more fragments. 1 means every coupling joins fragments of equal size; values
+    near 0 mean a small fragment was added to a much larger one. The harmonic
+    mean is dominated by the smallest ratio, so one very lopsided coupling pulls
+    ``B`` down even when the rest of the route is balanced.
 
-   The ``resolved`` flag is checked first: an empty route is ambiguous (it marks
-   both the best case, a purchasable molecule, and the worst case, an unsolved
-   one), and ``resolved`` is what disambiguates them.
+Because ``B`` is bounded in [0, 1], a route of depth ``D`` scores inside
+``(1/(D + 1), 1/D]``. Adjacent bands meet at ``1/(D + 1)`` but do not overlap:
+every ratio entering ``B`` is strictly positive, so ``B > 0`` and the lower bound
+is never attained, while depth ``D + 1`` cannot exceed it. A deeper route
+therefore cannot match or outscore a shallower one, whatever its balance -- the
+depth inversion of the previous weighted-sum score is gone by construction.
+Depth dominates; balance orders routes within a depth.
 
-2. Structural metrics on the non-empty trees (number of steps, longest linear
-   sequence, coupling fraction, fragment balance),
-   combined into a bounded [0, 1] structural score and gated into the tier.
+The score is therefore **lexicographic in (D, B)**: depth picks the band, balance
+orders strictly within it (at fixed ``D``, ``S`` is a strictly increasing function
+of ``B``), and ``B`` carries no weight at all across depths. Read ``B`` as an exact
+tiebreaker among equally deep routes, not as a term competing with depth.
 
-All scoring behaviour comes from a YAML config passed at call time (see
-``config/route_scoring.yaml``); no configuration lives in the source, and no
-global config object is used -- a :class:`ScoringConfig` is passed explicitly
-to every function that needs it.
+Tiers
+-----
+The ``resolved`` flag decides the tier, because an empty route is ambiguous: it
+marks both the best case (nothing to synthesise) and the worst (no route found).
+
+===========================  ==================  =========================
+``resolved`` / route         tier                score
+===========================  ==================  =========================
+True, route empty            ``purchasable``     ``PURCHASABLE_SCORE`` (2.0)
+True, route non-empty        ``solved``          ``S(D, B)``, in (0, 1]
+False, route empty           ``unsolved``        ``UNRESOLVED_SCORE`` (0.0)
+False, route non-empty       ``partial``         ``UNRESOLVED_SCORE`` (0.0)
+===========================  ==================  =========================
+
+So the score is not confined to [0, 1]: purchasable sits above every attainable
+route score and unresolved below it, making the three groups strictly ordered.
 
 Usage
 -----
-Run inside the environment that has RDKit (``mamba activate env-retrotac``)
-for exact heavy-atom counts; the scorer falls back to a SMILES approximation if
-RDKit is unavailable.
+Needs RDKit for the heavy-atom counts; there is deliberately no approximate
+fallback, since a wrong atom count silently corrupts ``B``.
 
-    uv run python retro_scores/route_scores/route_tree_score.py \\
-      --input data/llm_scoring/routes.csv \\
-      --config config/route_scoring.yaml \\
-      --output data/llm_scoring/routes_scored.csv \\
-      --sep '\\t'
+::
 
-The input CSV must contain a route column (a route dict such as
-``{1: [['P => R1.R2', label]], ...}``) and a boolean ``resolved`` column. Column
-names default to ``route``, ``resolved``, and ``SMILES``; set them in the
-``columns:`` block of the config, or override with ``--route-col``,
-``--resolved-col``, ``--smiles-col``. The delimiter is auto-detected; pass
-``--sep '\\t'`` for tab-separated files. To change the metric weights or the
-empty-route anchors, edit the config file -- do not modify the source.
+    python retro_scores/route_scores/route_tree_score.py \\
+        --input data/sets/routes_test.csv data/sets/routes_train_val.csv \\
+        --output-dir outputs/route_score_analysis --report --make-plots
 
-Output: the input CSV plus ``synthesizability``, a ``score_note``, and the
-``struct_*`` diagnostic columns. If ``--output`` is omitted, results are written
-to ``<input>_scored.csv``. Pass ``--output-dir`` to also write the printed
-statistics to a ``<input file name>.txt`` report in that directory, and
-``--make-plots`` to additionally save summary plots there (requires
-``matplotlib``, not a core dependency -- see ``pyproject.toml``'s ``training``
-extra). Without ``--output-dir``, ``--make-plots`` falls back to the scored
-CSV's own directory.
+Every input needs a route column (``{depth: [['P => R1.R2', label], ...]}``, as a
+dict or its string repr) and a boolean ``resolved`` column. Each one is written
+back to ``--output-dir`` as ``<stem>_scored.csv``: the input plus
+``synthesizability``, ``score_tier``, ``score_note`` and the ``struct_*``
+component columns, with any of those the input already carried renamed to
+``<name>_previous`` first, so an earlier run's values stay readable but never
+pass for this run's. The inputs themselves are never modified. ``--report`` writes
+one ``report.txt`` over all inputs together, with a per-file breakdown;
+``--make-plots`` writes the component and score PNGs beside it.
 
-The module can also be imported: :func:`score_route` scores one route,
-:func:`score_dataframe` scores a whole DataFrame.
+Importable: :func:`score_route` scores one route, :func:`score_dataframe` a whole
+table, and :func:`parse_route` returns the route tree other scripts build on.
 """
 from __future__ import annotations
 
-import re
 import argparse
 import ast
 import itertools
-from dataclasses import asdict, dataclass, field
+import statistics
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-# Optional RDKit: exact heavy-atom counts when available, regex fallback otherwise.
-try:
-    from rdkit import Chem
-    from rdkit import RDLogger
-
-    RDLogger.DisableLog("rdApp.*")
-    _HAVE_RDKIT: bool = True
-except ImportError:
-    _HAVE_RDKIT = False
-
 import pandas as pd
 
-# Organic-subset element matcher for the no-RDKit fallback (two-letter first).
-_ATOM_RE = re.compile(r"Cl|Br|[BCNOFPSIbcnofps]")
+try:  # RDKit is required at scoring time, not at import time.
+    from rdkit import Chem, RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+except ImportError:  # pragma: no cover - exercised only in RDKit-less envs
+    Chem = None
+
+#: Score for a molecule that needs no synthesis (resolved, empty route).
+PURCHASABLE_SCORE = 2.0
+#: Score for a molecule whose route search did not resolve.
+UNRESOLVED_SCORE = 0.0
+#: Balance used when a route has no step joining 2+ fragments, so no ratio exists.
+NEUTRAL_BALANCE = 0.5
+#: The boundary the paper classifies on. Carried over from the previous label and
+#: **under review, not a tuned value**: no route of depth 2 or more can reach it,
+#: since that band tops out at 0.5, so on this scale it is close to a test for
+#: ``depth == 1``. The report's "target structure" section quantifies that.
+CLASSIFICATION_THRESHOLD = 0.7
+
+#: Columns this scorer writes outside the ``struct_`` prefix it also owns.
+#: :func:`archive_previous_columns` moves any of these already on an input aside.
+OWNED_COLUMNS = ("synthesizability", "score_tier", "score_note")
+
+#: Component columns written by :func:`score_dataframe`, in output order.
+COMPONENT_COLUMNS = (
+    "n_steps",
+    "n_BB",
+    "depth",
+    "balance",
+    "balance_pairs",
+    "balance_fallback",
+    "n_couplings",
+    "coupling_fraction",
+)
 
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Route extraction
 # ---------------------------------------------------------------------------
-@dataclass
-class ScoringConfig:
-    """Immutable scoring parameters, loaded from ``config/route_scoring.yaml``."""
-
-    smiles_col: str = "SMILES"
-    resolved_col: str = "resolved"
-    route_col: str = "route"
-    weights: Dict[str, float] = field(
-        default_factory=lambda: {
-            "lls": 0.50,
-            "coupling": 0.30,
-            "balance": 0.20,
-        }
-    )
-    neutral_balance: float = 0.5
-    # Length term for the LLS: linear decay 1 - (lls-1)/(lls_max-1), anchored so
-    # lls=1 -> 1.0 (a one-step route keeps full length credit) and lls=lls_max -> 0.
-    lls_max: float = 11.0  # observed max LLS; the length term reaches 0 here
-    ceiling: float = 1.0  # empty route + resolved (purchasable): no tree to score
-    floor: float = 0.0  # empty route + unresolved (unsolved): no tree to score
-
-    @classmethod
-    def from_yaml(cls, path: str) -> "ScoringConfig":
-        """Build a config from a YAML file (see ``config/route_scoring.yaml``)."""
-        import yaml
-
-        with open(path, encoding="utf-8") as handle:
-            raw: Dict[str, Any] = yaml.safe_load(handle) or {}
-
-        cols: Dict[str, str] = raw.get("columns", {})
-        transforms: Dict[str, float] = raw.get("transforms", {})
-        bands: Dict[str, Any] = raw.get("bands", {})
-        return cls(
-            smiles_col=cols.get("smiles", cls.smiles_col),
-            resolved_col=cols.get("resolved", cls.resolved_col),
-            route_col=cols.get("route", cls.route_col),
-            weights=raw.get("weights", None) or cls().weights,
-            neutral_balance=transforms.get("neutral_balance", cls.neutral_balance),
-            lls_max=transforms.get("lls_max", cls.lls_max),
-            ceiling=bands.get("ceiling", cls.ceiling),
-            floor=bands.get("floor", cls.floor),
+@lru_cache(maxsize=None)
+def heavy_atoms(smiles: str) -> int:
+    """Heavy-atom count of *smiles*, or 0 if RDKit cannot parse it."""
+    if Chem is None:
+        raise ImportError(
+            "RDKit is required to score routes (heavy-atom counts feed the balance "
+            "term). Activate the scoring environment, e.g. `mamba activate env-retrotac`."
         )
+    mol = Chem.MolFromSmiles(smiles)
+    return mol.GetNumHeavyAtoms() if mol is not None else 0
 
 
-# ---------------------------------------------------------------------------
-# Molecule helpers
-# ---------------------------------------------------------------------------
-def heavy_atom_count(smiles: str) -> int:
-    """Return the heavy-atom count of a SMILES.
+def parse_route(route: Optional[Dict[Any, Sequence[Any]]]) -> Dict[str, Any]:
+    """Turn a ``{depth: [['P => R1.R2', label], ...]}`` dict into a route tree.
 
-    Uses RDKit for an exact count when available; otherwise approximates by
-    counting element symbols in the SMILES string (ignoring hydrogens).
+    Returns a dict with ``steps`` (a list of ``(product, [reactants])`` pairs in
+    input order), the ``products``, ``reactants``, ``leaves`` (reactants that are
+    never a product, i.e. the building blocks) and ``roots`` sets, and ``target``
+    (the root with the longest path, or None when the route has no root).
+
+    Reactants are split on ``.``, which also separates the components of a salt
+    or a mixture in SMILES. A salt reactant therefore reads as two reactants,
+    which turns a unimolecular step into a "coupling" and feeds a counter-ion
+    ratio into the balance term.
     """
-    if _HAVE_RDKIT:
-        mol = Chem.MolFromSmiles(smiles)
-        if mol is not None:
-            return mol.GetNumHeavyAtoms()
-    return max(1, len(_ATOM_RE.findall(smiles)))
-
-
-# ---------------------------------------------------------------------------
-# Parsed route tree
-# ---------------------------------------------------------------------------
-@dataclass
-class RouteTree:
-    """A parsed retrosynthesis route as a molecule directed acyclic graph."""
-
-    target: Optional[str]
-    reactions: List[Tuple[str, List[str], str, int]]  # (product, reactants, label, depth)
-    products: Set[str]
-    reactants: Set[str]
-
-    @property
-    def leaves(self) -> Set[str]:
-        """Building blocks: molecules that appear as a reactant but never a product."""
-        return self.reactants - self.products
-
-    @property
-    def intermediates(self) -> Set[str]:
-        """Non-target products (the internal nodes of the tree)."""
-        return self.products - ({self.target} if self.target else set())
-
-
-def parse_route(route: Dict[Any, Sequence[Sequence[str]]]) -> RouteTree:
-    """Turn a ``{depth: [['P => R1.R2', label], ...]}`` dict into a :class:`RouteTree`.
-
-    Reactants are split on ``.``, which also separates salt/mixture components in
-    SMILES; this is acceptable for structural counting but may slightly over-count
-    the rare salt.
-    """
-    reactions: List[Tuple[str, List[str], str, int]] = []
+    steps: List[Tuple[str, List[str]]] = []
     products: Set[str] = set()
     reactants: Set[str] = set()
-    for depth, steps in route.items():
-        for entry in steps:
-            reaction: str = entry[0]
-            label: str = entry[1] if len(entry) > 1 else ""
-            if "=>" not in reaction:
+
+    for entries in (route or {}).values():
+        for entry in entries:
+            reaction = entry[0] if isinstance(entry, (list, tuple)) else entry
+            if "=>" not in str(reaction):
                 continue
-            product_part, reactant_part = reaction.split("=>", 1)
-            product: str = product_part.strip()
-            these_reactants: List[str] = [
-                token.strip() for token in reactant_part.strip().split(".") if token.strip()
-            ]
-            reactions.append((product, these_reactants, label, int(depth)))
+            product_part, reactant_part = str(reaction).split("=>", 1)
+            product = product_part.strip()
+            these = [token.strip() for token in reactant_part.split(".") if token.strip()]
+            if not product or not these:
+                continue
+            steps.append((product, these))
             products.add(product)
-            reactants.update(these_reactants)
+            reactants.update(these)
 
-    roots: Set[str] = products - reactants
-    target: Optional[str] = next(iter(roots)) if roots else None
-    return RouteTree(target, reactions, products, reactants)
-
-
-# ---------------------------------------------------------------------------
-# Structural metrics
-# ---------------------------------------------------------------------------
-@dataclass
-class StructMetrics:
-    """Structural descriptors of one route tree plus the composite structural score."""
-
-    n_steps: int = 0
-    n_BB: int = 0  # number of building blocks (leaf molecules)  pylint: disable=invalid-name
-    max_depth: int = 0
-    lls: int = 0  # longest linear sequence (reactions on the critical path)
-    coupling_fraction: float = 0.0  # share of steps that join 2+ fragments (convergent couplings)
-    avg_branching: float = 0.0  # mean reactants per reaction
-    fragment_balance: float = 0.0  # mean min/max heavy-atom ratio over 2+ reactant steps
-    structural_score: float = 0.0  # composite of the structural terms, in [0, 1]
+    roots = products - reactants
+    tree: Dict[str, Any] = {
+        "steps": steps,
+        "products": products,
+        "reactants": reactants,
+        "leaves": reactants - products,
+        "roots": roots,
+        "target": None,
+    }
+    # Several roots mean the route dict holds disconnected fragments; take the
+    # deepest one so the choice is deterministic (the old code took an arbitrary
+    # set element, which varied between processes).
+    if roots:
+        tree["target"] = max(sorted(roots), key=lambda root: _longest_path(tree, root))
+    return tree
 
 
-def _longest_linear_sequence(tree: RouteTree) -> int:
-    """Return the longest root-to-leaf path counted in reactions."""
+def _longest_path(tree: Dict[str, Any], start: str) -> int:
+    """Longest path from *start* to a leaf, counted in reactions."""
     children: Dict[str, List[str]] = {}
-    for product, reactants, _label, _depth in tree.reactions:
+    for product, reactants in tree["steps"]:
         children.setdefault(product, []).extend(reactants)
 
-    memo: Dict[str, int] = {}
+    done: Dict[str, int] = {}
+    visiting: Set[str] = set()
 
-    def depth_of(node: str, seen: frozenset) -> int:
-        if node not in children or node in seen:
+    def walk(node: str) -> int:
+        if node not in children:  # a leaf: no reaction makes it
             return 0
-        if node in memo:
-            return memo[node]
-        result = 1 + max(depth_of(child, seen | {node}) for child in children[node])
-        memo[node] = result
-        return result
+        if node in done:
+            return done[node]
+        if node in visiting:  # cyclic route: stop rather than recurse forever
+            return 0
+        visiting.add(node)
+        longest = 1 + max(walk(child) for child in children[node])
+        visiting.discard(node)
+        done[node] = longest
+        return longest
 
-    return depth_of(tree.target, frozenset()) if tree.target else 0
+    return walk(start)
 
 
-def _step_balance(counts: List[int]) -> Optional[float]:
-    """Balance of one coupling step: mean min/max heavy-atom ratio over all
-    reactant pairs. For a 2-reactant step this is the single min/max ratio; for
-    3+ reactants every fragment contributes (not just the two extremes).
-    Returns None if the step's atom counts are unusable.
+def route_depth(tree: Dict[str, Any]) -> int:
+    """Route depth ``D``: the longest linear sequence in reactions, at least 1.
+
+    Equal to the planner's ``resolvedDepth`` on all but one of the 16,318 routes
+    in ``data/sets/``. A one-step route has ``D = 1``. A route with no root (only
+    possible if it is cyclic) also reports 1; :func:`score_dataframe` counts
+    those so they stay visible rather than silently scoring well.
     """
-    pair_ratios = [
-        min(a, b) / max(a, b)
-        for a, b in itertools.combinations(counts, 2)
-        if max(a, b) > 0
-    ]
-    return sum(pair_ratios) / len(pair_ratios) if pair_ratios else None
+    target = tree["target"]
+    return max(1, _longest_path(tree, target) if target else 0)
 
 
-def _fragment_balance(tree: RouteTree, neutral: float) -> float:
-    """Mean per-step balance over multi-reactant couplings.
+def fragment_balance(tree: Dict[str, Any]) -> Tuple[Optional[float], int]:
+    """Fragment balance ``B`` and the number of ratios behind it.
 
-    A value near 1 marks a balanced coupling of comparable modules (easier,
-    convergent); a value near 0 marks a small fragment added to a large one
-    (linear decoration). ``neutral`` is returned when no 2+ reactant step exists.
+    Collects ``min/max`` heavy-atom ratios over every pair of reactants of every
+    step with 2+ reactants, then takes their harmonic mean. Unimolecular steps
+    contribute nothing and are not counted in the mean. Returns ``(None, 0)``
+    when no ratio could be formed, so the caller can apply
+    :data:`NEUTRAL_BALANCE` and record that it did.
     """
-    step_balances: List[float] = []
-    for _product, reactants, _label, _depth in tree.reactions:
-        if len(reactants) >= 2:
-            counts = [heavy_atom_count(smiles) for smiles in reactants]
-            balance = _step_balance(counts)
-            if balance is not None:
-                step_balances.append(balance)
-    return sum(step_balances) / len(step_balances) if step_balances else neutral
+    ratios: List[float] = []
+    for _product, reactants in tree["steps"]:
+        if len(reactants) < 2:
+            continue
+        counts = [heavy_atoms(smiles) for smiles in reactants]
+        ratios.extend(
+            min(a, b) / max(a, b)
+            for a, b in itertools.combinations(counts, 2)
+            if min(a, b) > 0
+        )
+    if not ratios:
+        return None, 0
+    return statistics.harmonic_mean(ratios), len(ratios)
 
 
-def _length_term(lls: int, config: ScoringConfig) -> float:
-    """Map the longest linear sequence to a [0, 1] length score.
-
-    Linear decay ``1 - (lls - 1) / (lls_max - 1)`` (clipped at 0). Anchored so
-    lls=1 -> 1.0 (a one-step route keeps full length credit) and lls=lls_max
-    -> 0. A higher ``lls_max`` softens the penalty on longer routes.
-    """
-    lls = max(1, lls)
-    return max(0.0, 1.0 - (lls - 1) / (config.lls_max - 1))
-
-
-def compute_metrics(tree: RouteTree, config: ScoringConfig) -> StructMetrics:
-    """Compute the structural metrics and composite structural score for one route tree."""
-    metrics = StructMetrics()
-    if not tree.reactions:
-        return metrics
-
-    metrics.n_steps = len(tree.reactions)
-    metrics.n_BB = len(tree.leaves)
-    metrics.max_depth = max(depth for *_rest, depth in tree.reactions)
-    metrics.lls = _longest_linear_sequence(tree)
-    couplings = sum(1 for _p, reactants, _l, _d in tree.reactions if len(reactants) >= 2)
-    metrics.coupling_fraction = couplings / metrics.n_steps
-    metrics.avg_branching = (
-        sum(len(reactants) for _p, reactants, _l, _d in tree.reactions) / metrics.n_steps
-    )
-    metrics.fragment_balance = _fragment_balance(tree, config.neutral_balance)
-
-    # Length term: linear decay anchored at lls=1 -- see _length_term.
-    ease_lls = _length_term(metrics.lls, config)
-    weights = config.weights
-    weighted_sum = (
-        weights["lls"] * ease_lls
-        + weights["coupling"] * metrics.coupling_fraction
-        + weights["balance"] * metrics.fragment_balance
-    )
-    metrics.structural_score = weighted_sum / sum(weights.values())
-    return metrics
+def route_score(depth: int, balance: float) -> float:
+    """``S(D, B) = 1 / (D + 1 - B)`` for a route of depth *depth* and balance *balance*."""
+    return 1.0 / (max(1, depth) + 1.0 - balance)
 
 
 # ---------------------------------------------------------------------------
-# Gating into the final synthesizability score
+# Scoring
 # ---------------------------------------------------------------------------
-@dataclass
-class RouteScore:
-    """The tier, final score, and (for non-empty trees) the structural metrics."""
-
-    tier: str
-    resolved: bool
-    synthesizability: float
-    metrics: Optional[StructMetrics] = None
-    note: str = ""
-
-
 def score_route(
     resolved: bool,
-    route: Dict[Any, Sequence[Sequence[str]]],
-    config: Optional[ScoringConfig] = None,
-) -> RouteScore:
-    """Score one route by tier, gating on ``resolved`` first.
+    route: Optional[Dict[Any, Sequence[Any]]],
+) -> Dict[str, Any]:
+    """Score one route and return its tier, score and components.
 
-    The final score is the structural score of the route. The two empty-route
-    cases have no tree to score, so they take fixed anchors: ``ceiling`` when
-    resolved (purchasable as-is) and ``floor`` when not (unsolved). Any route
-    with reactions -- solved or unresolved -- scores at its structural score, so
-    an empty route (0) and a partial route (> 0) remain distinguishable.
-
-    An empty route is ambiguous (purchasable vs unsolved); the ``resolved`` flag
-    disambiguates the two cases, so it is checked before route-emptiness.
+    Keys: ``tier``, ``note``, ``synthesizability``, plus every name in
+    :data:`COMPONENT_COLUMNS` (None for the tiers that have no tree to measure).
     """
-    config = config or ScoringConfig()
-    empty: bool = not route
-
+    empty = not route
     if resolved and empty:
-        return RouteScore("purchasable", True, config.ceiling, note="molecule purchasable as-is")
-    if not resolved and empty:
-        return RouteScore("unsolved", False, config.floor, note="no route found")
+        return _result("purchasable", "molecule purchasable as-is", PURCHASABLE_SCORE)
+    if not resolved:
+        tier, note = ("unsolved", "no route found") if empty else (
+            "partial",
+            "partial route (not all leaves in stock)",
+        )
+        return _result(tier, note, UNRESOLVED_SCORE)
 
     tree = parse_route(route)
-    metrics = compute_metrics(tree, config)
-    tier = "solved" if resolved else "unresolved"
-    note = "fully solved" if resolved else "partial route (not all leaves in stock)"
-    return RouteScore(tier, resolved, metrics.structural_score, metrics, note)
+    if not tree["steps"]:  # route column held something unparseable
+        return _result("unsolved", "route could not be parsed", UNRESOLVED_SCORE)
+
+    depth = route_depth(tree)
+    balance, n_pairs = fragment_balance(tree)
+    fallback = balance is None
+    if fallback:
+        balance = NEUTRAL_BALANCE
+    couplings = sum(1 for _product, reactants in tree["steps"] if len(reactants) >= 2)
+    n_steps = len(tree["steps"])
+
+    return _result(
+        "solved",
+        "fully solved",
+        route_score(depth, balance),
+        n_steps=n_steps,
+        n_BB=len(tree["leaves"]),
+        depth=depth,
+        balance=balance,
+        balance_pairs=n_pairs,
+        balance_fallback=fallback,
+        n_couplings=couplings,
+        coupling_fraction=couplings / n_steps,
+        no_target=tree["target"] is None,
+        multi_root=len(tree["roots"]) > 1,
+    )
+
+
+def _result(tier: str, note: str, score: float, **components: Any) -> Dict[str, Any]:
+    """Assemble one result dict, defaulting every unmeasured component to None."""
+    result: Dict[str, Any] = {"tier": tier, "note": note, "synthesizability": score}
+    result.update(dict.fromkeys(COMPONENT_COLUMNS))
+    result.update({"no_target": False, "multi_root": False})
+    result.update(components)
+    return result
+
+
+def parse_route_cell(raw: Any) -> Dict[Any, Sequence[Any]]:
+    """Read one route cell: a dict already, its string repr, or a blank/NaN cell."""
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        value = ast.literal_eval(raw)
+    except (ValueError, SyntaxError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def archive_previous_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Rename every column this scorer owns to ``<name>_previous``.
+
+    The scorer owns the ``struct_`` prefix and :data:`OWNED_COLUMNS`. An input
+    already carrying a label from an earlier run would otherwise come out with
+    old and new values side by side under one prefix -- some overwritten in
+    place, some left untouched and stale -- and a stale ``struct_fragment_balance``
+    next to a fresh ``struct_balance`` is indistinguishable from a current
+    column. Renaming keeps the old values available for the report's
+    old-against-new comparison without letting them pass for current.
+
+    Renaming the whole namespace rather than a list of known names means a
+    column from an older scorer this version has never heard of is archived too.
+    A column whose ``_previous`` name is already taken is left alone, so a third
+    run overwrites its own stale column instead of clobbering the archive.
+    """
+    renames = {
+        name: f"{name}_previous"
+        for name in frame.columns
+        if (name.startswith("struct_") or name in OWNED_COLUMNS)
+        and not name.endswith("_previous")
+        and f"{name}_previous" not in frame.columns
+    }
+    return frame.rename(columns=renames) if renames else frame
 
 
 def score_dataframe(
-    dataframe: "Any",
-    config: Optional[ScoringConfig] = None,
-) -> "Any":
-    """Add tier, synthesizability, and structural-metric columns to a DataFrame.
+    frame: pd.DataFrame,
+    route_col: str = "route",
+    resolved_col: str = "resolved",
+) -> pd.DataFrame:
+    """Add ``synthesizability``, ``score_tier``, ``score_note`` and ``struct_*`` columns."""
+    results = [
+        score_route(bool(row[resolved_col]), parse_route_cell(row[route_col]))
+        for _index, row in frame.iterrows()
+    ]
 
-    The route column may hold the dict itself or its string repr; empty or
-    malformed routes fall through to the unsolved floor.
-    """
-    config = config or ScoringConfig()
-    scores: List[float] = []
-    notes: List[str] = []
-    # `structural_score` is omitted: it equals `synthesizability` for scored
-    # routes and is redundant in the output.
-    metric_columns: Dict[str, List[Any]] = {
-        name: [] for name in StructMetrics().__dict__ if name != "structural_score"
-    }
+    scored = frame.copy()
+    scored["synthesizability"] = [r["synthesizability"] for r in results]
+    for name in COMPONENT_COLUMNS:
+        scored[f"struct_{name}"] = [r[name] for r in results]
+    scored["score_tier"] = [r["tier"] for r in results]
+    scored["score_note"] = [r["note"] for r in results]
 
-    for _index, row in dataframe.iterrows():
-        route = row[config.route_col]
-        if isinstance(route, str):
-            try:
-                route = ast.literal_eval(route) if route.strip() else {}
-            except (ValueError, SyntaxError):
-                route = {}
-        result = score_route(bool(row[config.resolved_col]), route or {}, config)
-        scores.append(result.synthesizability)
-        notes.append(result.note)
-        metric_values = asdict(result.metrics) if result.metrics else dict.fromkeys(metric_columns)
-        for name in metric_columns:
-            metric_columns[name].append(metric_values[name])
-
-    dataframe = dataframe.copy()
-    dataframe["synthesizability"] = scores
-    for name, column in metric_columns.items():
-        dataframe[f"struct_{name}"] = column
-    dataframe["score_note"] = notes
-    return dataframe
+    # Data-quality flags, reported but not written out: a route with no root is
+    # cyclic, and several roots mean disconnected fragments in one route dict.
+    scored.attrs["n_no_target"] = sum(1 for r in results if r["no_target"])
+    scored.attrs["n_multi_root"] = sum(1 for r in results if r["multi_root"])
+    return scored
 
 
 # ---------------------------------------------------------------------------
-# Command-line interface
+# Report
+# ---------------------------------------------------------------------------
+def _describe(series: pd.Series, label: str) -> str:
+    """One block of summary statistics for *series*."""
+    clean = series.dropna()
+    if clean.empty:
+        return f"\n{label}: no values"
+    return f"\n{label} (n={len(clean)}):\n{clean.describe().to_string()}"
+
+
+def eta_squared(values: pd.Series, groups: pd.Series) -> float:
+    """One-way ANOVA eta-squared: between-group variance over total variance.
+
+    The share of *values*' variance explained by *groups* alone. Returns NaN when
+    *values* does not vary, so a degenerate column reports nothing rather than
+    dividing by zero.
+    """
+    frame = pd.DataFrame({"y": values, "g": groups}).dropna()
+    if frame.empty:
+        return float("nan")
+    grand = frame["y"].mean()
+    ss_total = ((frame["y"] - grand) ** 2).sum()
+    if ss_total == 0:
+        return float("nan")
+    ss_between = (
+        frame.groupby("g")["y"]
+        .agg(["size", "mean"])
+        .eval("size * (mean - @grand) ** 2")
+        .sum()
+    )
+    return ss_between / ss_total
+
+
+def _target_structure(scored: pd.DataFrame, routes: pd.DataFrame) -> List[str]:
+    """The "target structure" block: what the label is actually made of.
+
+    Three things a reader of the paper needs, none of them visible from the
+    score distribution alone: how much of the label is just depth, how the
+    :data:`CLASSIFICATION_THRESHOLD` behaves on this scale, and the per-depth
+    score ceiling that explains why.
+    """
+    lines = ["", "=" * 72, "target structure", "=" * 72]
+    n = len(scored)
+
+    # 1. How much of the label is depth alone.
+    lines.append("")
+    lines.append("(a) share of the label's variance explained by route depth alone")
+    lines.append("    (one-way ANOVA eta-squared of the label by struct_depth,")
+    lines.append(f"     tier=solved, n={len(routes)})")
+    lines.append("")
+    eta_new = eta_squared(routes["synthesizability"], routes["struct_depth"])
+    lines.append(f"  new score  S = 1/(D+1-B) : {eta_new * 100:.2f}%")
+    if "synthesizability_previous" in routes.columns:
+        # Same rows and the same groups, so the two percentages are comparable.
+        eta_old = eta_squared(routes["synthesizability_previous"], routes["struct_depth"])
+        lines.append(f"  previous score           : {eta_old * 100:.2f}%")
+        lines.append("  (the same rows and the same depth groups for both labels)")
+    lines.append("")
+    lines.append("  B only moves S inside the band (1/(D+1), 1/D] and cannot cross a")
+    lines.append("  depth boundary, so the new label is close to a restatement of D.")
+    lines.append("  That is the intended price of removing the depth inversion.")
+
+    # 2. The classification boundary, which the scale change has moved under us.
+    above_new = scored["synthesizability"] > CLASSIFICATION_THRESHOLD
+    lines.append("")
+    lines.append(f"(b) rows above the {CLASSIFICATION_THRESHOLD} classification boundary "
+                 f"(strictly greater), of all {n}")
+    lines.append("")
+    lines.append(f"  new score      : {int(above_new.sum()):>6} rows  ({above_new.mean() * 100:.2f}%)")
+    if "synthesizability_previous" in scored.columns:
+        above_old = scored["synthesizability_previous"] > CLASSIFICATION_THRESHOLD
+        lines.append(f"  previous score : {int(above_old.sum()):>6} rows  "
+                     f"({above_old.mean() * 100:.2f}%)")
+    lines.append("")
+    lines.append("  new score, by tier:")
+    breakdown = (
+        scored.assign(_above=above_new)
+        .groupby("score_tier")
+        .agg(rows=("_above", "size"), above=("_above", "sum"))
+    )
+    for tier, row in breakdown.iterrows():
+        share = row["above"] / row["rows"] * 100 if row["rows"] else 0.0
+        lines.append(f"    {tier:<12} {int(row['above']):>5} of {int(row['rows']):>5} rows "
+                     f"({share:>6.2f}% of tier, {row['above'] / n * 100:>5.2f}% of all)")
+
+    # 3. The per-depth ceiling that explains (b): B <= 1, so max S at depth D is 1/D.
+    lines.append("")
+    lines.append("(c) maximum attainable score per depth, S(D, B=1) = 1/D")
+    lines.append("")
+    ceilings = (
+        routes.groupby("struct_depth")
+        .agg(n=("synthesizability", "size"), S_observed_max=("synthesizability", "max"))
+        .assign(S_attainable_max=lambda f: 1.0 / f.index,
+                clears_threshold=lambda f: f["S_attainable_max"] > CLASSIFICATION_THRESHOLD)
+    )
+    lines.append(ceilings.round(4).to_string())
+    cleared = [int(d) for d in ceilings.index[ceilings["clears_threshold"]]]
+    lines.append("")
+    lines.append(
+        f"  Only depth {cleared} can reach {CLASSIFICATION_THRESHOLD} at all: depth 2 "
+        f"tops out at {1 / 2:.1f} and every deeper band is lower."
+    )
+    lines.append(f"  So on this scale \"above {CLASSIFICATION_THRESHOLD}\" is close to a test for")
+    lines.append("  depth == 1 (plus the purchasable anchor at 2.0), which is not the")
+    lines.append("  decision the previous label's boundary encoded. Re-choose it on the")
+    lines.append("  new scale: the band edges 1/D are the principled candidates (0.5 is")
+    lines.append("  the D=1/D=2 divide, 0.3333 the D=2/D=3 divide).")
+    return lines
+
+
+def build_report(scored: pd.DataFrame) -> str:
+    """Render the statistics report written to ``report.txt`` and printed to stdout."""
+    lines: List[str] = ["=" * 72, "route score report: S(D, B) = 1 / (D + 1 - B)", "=" * 72]
+    n = len(scored)
+    lines.append(f"rows: {n}")
+    lines.append(
+        f"anchors: purchasable={PURCHASABLE_SCORE}  unresolved={UNRESOLVED_SCORE}  "
+        f"fallback balance={NEUTRAL_BALANCE}"
+    )
+
+    counts = scored["score_tier"].value_counts()
+    percent = (counts / n * 100).round(2)
+    lines.append("\ntier counts:")
+    lines.append(pd.DataFrame({"n": counts, "%": percent}).to_string())
+
+    if "source" in scored.columns and scored["source"].nunique() > 1:
+        lines.append("\nper input file:")
+        lines.append(
+            scored.pivot_table(index="source", columns="score_tier",
+                               values="synthesizability", aggfunc="size", fill_value=0)
+            .assign(mean_score=scored.groupby("source")["synthesizability"].mean().round(4))
+            .to_string()
+        )
+
+    lines.append(_describe(scored["synthesizability"], "final score, all rows"))
+    routes = scored[scored["score_tier"] == "solved"]
+    lines.append(_describe(routes["synthesizability"], "final score, scored routes only"))
+
+    lines.append("\nscore by tier:")
+    lines.append(
+        scored.groupby("score_tier")["synthesizability"]
+        .agg(["count", "min", "mean", "max"])
+        .round(4)
+        .to_string()
+    )
+
+    if not routes.empty:
+        lines.append(_describe(routes["struct_depth"], "component D (route depth)"))
+        lines.append(_describe(routes["struct_balance"], "component B (fragment balance)"))
+        lines.append(_describe(routes["struct_n_steps"], "steps per route"))
+        lines.append(_describe(routes["struct_coupling_fraction"], "coupling fraction"))
+
+        lines.append("\nscore and balance by depth, with the analytic band (1/(D+1), 1/D]:")
+        by_depth = routes.groupby("struct_depth").agg(
+            n=("synthesizability", "size"),
+            B_mean=("struct_balance", "mean"),
+            S_min=("synthesizability", "min"),
+            S_mean=("synthesizability", "mean"),
+            S_max=("synthesizability", "max"),
+        )
+        by_depth["band_low"] = 1.0 / (by_depth.index + 1)
+        by_depth["band_high"] = 1.0 / by_depth.index
+        lines.append(by_depth.round(4).to_string())
+
+        # By construction no deeper route can outscore a shallower one; verify it.
+        depths = sorted(by_depth.index)
+        inversions = [
+            (shallow, deep)
+            for shallow, deep in zip(depths, depths[1:])
+            if by_depth.loc[deep, "S_max"] >= by_depth.loc[shallow, "S_min"]
+        ]
+        lines.append(
+            "\ndepth monotonicity: "
+            + ("no inversions between adjacent depths" if not inversions
+               else f"INVERSIONS between depths {inversions}")
+        )
+
+        n_fallback = int(routes["struct_balance_fallback"].sum())
+        lines.append(
+            f"\nbalance fallback (no step with 2+ reactants): {n_fallback} "
+            f"({100 * n_fallback / len(routes):.2f}% of scored routes)"
+        )
+        lines.append(_describe(routes["struct_balance_pairs"], "reactant pairs behind B"))
+
+    lines.append(
+        f"\ndata-quality flags: cyclic routes with no root="
+        f"{scored.attrs.get('n_no_target', 0)}, "
+        f"routes with several roots={scored.attrs.get('n_multi_root', 0)}"
+    )
+
+    # The previous score, where the input still carries it, so the relabelling is visible.
+    if "synthesizability_previous" in scored.columns:
+        both = scored[["synthesizability", "synthesizability_previous"]].dropna()
+        if len(both) > 1:
+            lines.append(
+                f"\nagainst the previous score (n={len(both)}): "
+                f"pearson={both.corr().iloc[0, 1]:.4f}, "
+                f"spearman={both.corr(method='spearman').iloc[0, 1]:.4f}"
+            )
+            lines.append(_describe(scored["synthesizability_previous"], "previous score"))
+
+    if not routes.empty:
+        lines.extend(_target_structure(scored, routes))
+
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Plots
+# ---------------------------------------------------------------------------
+def save_plots(scored: pd.DataFrame, output_dir: Path, stem: str = "route_score") -> List[Path]:
+    """Save component and score plots as PNGs; returns the paths written."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as exc:  # pragma: no cover
+        raise SystemExit(
+            "--make-plots needs matplotlib, which ships with the 'training' extra "
+            "(uv sync --extra training)."
+        ) from exc
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    routes = scored[scored["score_tier"] == "solved"]
+    written: List[Path] = []
+
+    def finish(fig, name: str) -> None:
+        fig.tight_layout()
+        path = output_dir / f"{stem}_{name}.png"
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+        written.append(path)
+
+    # 1. The components and the final score, one panel each.
+    fig, axes = plt.subplots(2, 3, figsize=(13, 7))
+    fig.suptitle("score components and final score")
+    panels = [
+        (routes["struct_depth"], "D (route depth)", "depth"),
+        (routes["struct_balance"], "B (fragment balance)", "balance"),
+        (routes["struct_n_steps"], "steps per route", "steps"),
+        (routes["struct_coupling_fraction"], "coupling fraction", "fraction"),
+        (routes["synthesizability"], "S, scored routes", "score"),
+        (scored["synthesizability"], "S, all rows incl. anchors", "score"),
+    ]
+    for axis, (values, title, xlabel) in zip(axes.flat, panels):
+        axis.hist(pd.to_numeric(values, errors="coerce").dropna(), bins=25,
+                  color="steelblue", edgecolor="white")
+        axis.set_title(title)
+        axis.set_xlabel(xlabel)
+        axis.set_ylabel("count")
+    finish(fig, "components")
+
+    # 2. How the two components combine: the non-overlapping depth bands.
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.5))
+    depths = sorted(routes["struct_depth"].dropna().unique())
+
+    axes[0].boxplot([routes.loc[routes["struct_depth"] == d, "synthesizability"] for d in depths],
+                    tick_labels=[int(d) for d in depths])
+    axes[0].plot(range(1, len(depths) + 1), [1 / d for d in depths], "r--", label="1/D (band top)")
+    axes[0].plot(range(1, len(depths) + 1), [1 / (d + 1) for d in depths], "r:",
+                 label="1/(D+1) (band floor)")
+    axes[0].set(title="score by depth", xlabel="D", ylabel="S")
+    axes[0].legend(fontsize=8)
+
+    scatter = axes[1].scatter(routes["struct_balance"], routes["synthesizability"],
+                              c=routes["struct_depth"], cmap="viridis", s=6, alpha=0.5)
+    axes[1].set(title="score vs balance, coloured by depth", xlabel="B", ylabel="S")
+    fig.colorbar(scatter, ax=axes[1], label="D")
+
+    axes[2].boxplot([routes.loc[routes["struct_depth"] == d, "struct_balance"] for d in depths],
+                    tick_labels=[int(d) for d in depths])
+    axes[2].set(title="balance by depth", xlabel="D", ylabel="B")
+    finish(fig, "score_surface")
+
+    # 3. Tier composition, since two tiers are fixed anchors rather than scores.
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+    counts = scored["score_tier"].value_counts()
+    axes[0].bar(counts.index, counts.values, color="steelblue")
+    axes[0].set(title="rows per tier", ylabel="count")
+    axes[0].tick_params(axis="x", rotation=15)
+    axes[1].hist(scored["synthesizability"], bins=40, color="steelblue", edgecolor="white")
+    axes[1].set(title="final score, all tiers", xlabel="S", ylabel="count")
+    axes[1].set_yscale("log")
+    finish(fig, "tiers")
+
+    # 4. Old against new, where the input still carries the previous label.
+    if "synthesizability_previous" in scored.columns:
+        fig, axis = plt.subplots(figsize=(5.5, 5))
+        axis.scatter(scored["synthesizability_previous"], scored["synthesizability"],
+                     s=6, alpha=0.4, color="steelblue")
+        axis.set(title="new score vs previous score", xlabel="previous", ylabel="new")
+        finish(fig, "vs_previous")
+
+    return written
+
+
+# ---------------------------------------------------------------------------
+# CLI
 # ---------------------------------------------------------------------------
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="Tiered synthesizability scoring from single retrosynthesis route trees."
+        description="Score retrosynthesis routes with S(D, B) = 1 / (D + 1 - B).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--input", "-i", help="input CSV of routes")
-    parser.add_argument("--output", "-o", help="output CSV path (default: <input>_scored.csv)")
-    parser.add_argument("--config", "-c", help="path to the scoring YAML (default: config/route_scoring.yaml)",
-                        default="config/route_scoring.yaml")
-    parser.add_argument("--route-col", help="override the route-dict column name. Default: 'route'", default="route")
-    parser.add_argument("--resolved-col", help="override the solvability-flag column name. Default: 'resolved'", default="resolved")
-    parser.add_argument("--smiles-col", help="override the molecule-id column name. Default: 'smiles'", default="smiles")
-    parser.add_argument("--sep", help="CSV delimiter (default: auto-detect; use '\\t' for TSV)", default=None)
-    parser.add_argument(
-        "--output-dir",
-        help="directory to write a '<input file name>.txt' statistics report into "
-        "(and plots, if --make-plots); statistics are always printed to stdout regardless",
-        default=None,
-    )
-    parser.add_argument(
-        "--make-plots",
-        action="store_true",
-        help="also generate and save summary plots (needs matplotlib); saved under "
-        "--output-dir, or next to the scored CSV if --output-dir is omitted",
-    )
+    parser.add_argument("--input", "-i", nargs="+", required=True,
+                        help="one or more route CSVs; each is scored separately")
+    parser.add_argument("--output-dir", "-o", default="outputs/route_score_analysis",
+                        help="directory for the scored CSVs, report.txt and plots")
+    parser.add_argument("--route-col", default="route", help="route-dict column")
+    parser.add_argument("--resolved-col", default="resolved", help="solvability-flag column")
+    parser.add_argument("--sep", default=None,
+                        help="CSV delimiter (default: sniff; use '\\t' for TSV)")
+    parser.add_argument("--report", action="store_true",
+                        help="write report.txt over all inputs (always printed to stdout)")
+    parser.add_argument("--make-plots", action="store_true",
+                        help="also save component and score PNGs (needs matplotlib)")
     return parser.parse_args()
 
 
-def _load_config(args: argparse.Namespace) -> ScoringConfig:
-    """Build a :class:`ScoringConfig` from the YAML and CLI column overrides."""
-    config = ScoringConfig.from_yaml(args.config) if args.config else ScoringConfig()
-    if args.route_col:
-        config.route_col = args.route_col
-    if args.resolved_col:
-        config.resolved_col = args.resolved_col
-    if args.smiles_col:
-        config.smiles_col = args.smiles_col
-    return config
-
-
-def _score_bins(scored: pd.DataFrame) -> "pd.Series":
-    """Bucket ``synthesizability`` into fixed [0, 1] quintiles, in bin order."""
-    bin_edges = [0, 0.2, 0.4, 0.6, 0.8, 1.0 + 1e-9]
-    bin_labels = ["[0.0-0.2)", "[0.2-0.4)", "[0.4-0.6)", "[0.6-0.8)", "[0.8-1.0]"]
-    return pd.cut(
-        scored["synthesizability"], bins=bin_edges, labels=bin_labels, right=False, include_lowest=True
-    )
-
-
-def _build_report(scored: pd.DataFrame, config: ScoringConfig, output_path: str) -> str:
-    """Render the same summary statistics the CLI prints, as one text block."""
-    n_rows = len(scored)
-    lines: List[str] = []
-    lines.append(f"rdkit available: {_HAVE_RDKIT}")
-    lines.append(f"scored {n_rows} routes")
-
-    lines.append(f"\ncategory distribution:\n{scored['score_note'].value_counts().to_string()}")
-    category_pct = (scored["score_note"].value_counts(normalize=True) * 100).round(1)
-    lines.append(f"\ncategory distribution (%):\n{category_pct.to_string()}")
-
-    n_resolved = int(scored[config.resolved_col].sum())
-    lines.append(f"\nresolved: {n_resolved} / {n_rows} ({100 * n_resolved / n_rows:.1f}%)")
-
-    lines.append(f"\nsynthesizability distribution:\n{scored['synthesizability'].describe().to_string()}")
-    lines.append(f"\nsynthesizability histogram:\n{_score_bins(scored).value_counts().sort_index().to_string()}")
-
-    # Structural metrics only exist for rows with a non-empty tree (solved/unresolved
-    # tiers); purchasable/unsolved rows hit the ceiling/floor anchors with no tree.
-    struct_cols = [c for c in scored.columns if c.startswith("struct_")]
-    has_tree = scored["struct_n_steps"].notna()
-    if has_tree.any():
-        lines.append(
-            f"\nstructural metrics (routes with a non-empty tree, n={int(has_tree.sum())}):\n"
-            f"{scored.loc[has_tree, struct_cols].describe().to_string()}"
-        )
-
-    lines.append(f"\nsaved -> {output_path}")
-    return "\n".join(lines)
-
-
-def _save_plots(scored: pd.DataFrame, output_dir: Path, stem: str) -> List[Path]:
-    """Save summary plots (category counts, synthesizability, structural metrics) as PNGs.
-
-    Lazily imports matplotlib since it is not a core dependency of this
-    package (it ships only with the ``training`` extra) -- most callers of
-    ``route_tree_score.py`` never need it.
-    """
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError as exc:
-        raise SystemExit(
-            "--make-plots needs matplotlib, which is not installed in this environment "
-            "(it ships with the 'training' extra, e.g. `uv sync --extra training`, or "
-            "apptainer/training.def)."
-        ) from exc
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    saved: List[Path] = []
-
-    fig, ax = plt.subplots(figsize=(6, 4))
-    counts = scored["score_note"].value_counts()
-    ax.bar(counts.index, counts.values, color="steelblue")
-    ax.set_ylabel("count")
-    ax.set_title("route category distribution")
-    ax.tick_params(axis="x", rotation=20)
-    fig.tight_layout()
-    path = output_dir / f"{stem}_category_distribution.png"
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-    saved.append(path)
-
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.hist(scored["synthesizability"].dropna(), bins=20, color="steelblue", edgecolor="white")
-    ax.set_xlabel("synthesizability")
-    ax.set_ylabel("count")
-    ax.set_title("synthesizability distribution")
-    fig.tight_layout()
-    path = output_dir / f"{stem}_synthesizability_hist.png"
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-    saved.append(path)
-
-    has_tree = scored["struct_n_steps"].notna()
-    if has_tree.any():
-        struct_metrics = ["struct_n_steps", "struct_lls", "struct_coupling_fraction", "struct_fragment_balance"]
-        fig, axes = plt.subplots(2, 2, figsize=(9, 7))
-        for metric, axis in zip(struct_metrics, axes.flat):
-            axis.hist(scored.loc[has_tree, metric], bins=15, color="steelblue", edgecolor="white")
-            axis.set_title(metric.removeprefix("struct_"))
-        fig.suptitle(f"structural metrics (n={int(has_tree.sum())})")
-        fig.tight_layout()
-        path = output_dir / f"{stem}_structural_metrics.png"
-        fig.savefig(path, dpi=150)
-        plt.close(fig)
-        saved.append(path)
-
-    return saved
-
-
 def main() -> None:
-    """Score an input CSV of routes, write the scored CSV, and print a summary."""
+    """Score every input CSV, write the scored copies, and report on the result."""
     args = parse_args()
+    separator = args.sep.encode().decode("unicode_escape") if args.sep else None
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    if not args.input:
-        raise SystemExit("provide --input CSV")
+    per_file: List[pd.DataFrame] = []
+    for input_path in args.input:
+        frame = pd.read_csv(input_path, sep=separator, engine="python")
+        for column in (args.route_col, args.resolved_col):
+            if column not in frame.columns:
+                raise SystemExit(
+                    f"{input_path}: column '{column}' not found. Available: {list(frame.columns)}"
+                )
+        # Move any label already on the input aside so the report can compare old
+        # with new and no stale column passes for a fresh one.
+        frame = archive_previous_columns(frame)
 
-    config = _load_config(args)
+        scored = score_dataframe(frame, args.route_col, args.resolved_col)
+        scored_path = output_dir / f"{Path(input_path).stem}_scored.csv"
+        scored.to_csv(scored_path, index=False)
+        print(f"scored {len(scored):>6} rows from {input_path} -> {scored_path}")
 
-    # sep=None + the python engine sniffs the delimiter; an explicit --sep
-    # overrides. Route dicts are comma-heavy, so TSV files must not be read
-    # as comma-separated.
-    separator: Optional[str] = args.sep.encode().decode("unicode_escape") if args.sep else None
-    dataframe = pd.read_csv(args.input, sep=separator, engine="python")
-    for column in (config.route_col, config.resolved_col):
-        if column not in dataframe.columns:
-            raise SystemExit(f"column '{column}' not found. Available: {list(dataframe.columns)}")
+        tagged = scored.copy()
+        tagged["source"] = Path(input_path).name
+        tagged.attrs = scored.attrs
+        per_file.append(tagged)
 
-    scored = score_dataframe(dataframe, config)
+    combined = pd.concat(per_file, ignore_index=True)
+    combined.attrs = {
+        key: sum(frame.attrs.get(key, 0) for frame in per_file)
+        for key in ("n_no_target", "n_multi_root")
+    }
 
-    output_path: str = args.output or f"{Path(args.input).with_suffix('')}_scored.csv"
-    scored.to_csv(output_path, index=False)
+    report = build_report(combined)
+    print(f"\n{report}")
 
-    report = _build_report(scored, config, output_path)
-    print(report)
-
-    if args.output_dir:
-        report_dir = Path(args.output_dir)
-        report_dir.mkdir(parents=True, exist_ok=True)
-        report_path = report_dir / f"{Path(args.input).stem}.txt"
-        report_path.write_text(report + "\n", encoding="utf-8")
-        print(f"\nreport saved -> {report_path}")
-
+    if args.report:
+        report_path = output_dir / "report.txt"
+        report_path.write_text(f"inputs: {', '.join(args.input)}\n{report}", encoding="utf-8")
+        print(f"report -> {report_path}")
     if args.make_plots:
-        plot_dir = Path(args.output_dir) if args.output_dir else Path(output_path).parent
-        saved_plots = _save_plots(scored, plot_dir, Path(args.input).stem)
-        for plot_path in saved_plots:
-            print(f"plot saved -> {plot_path}")
+        for path in save_plots(combined, output_dir):
+            print(f"plot   -> {path}")
 
 
 if __name__ == "__main__":
