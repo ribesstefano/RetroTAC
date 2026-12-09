@@ -105,6 +105,8 @@ NEUTRAL_BALANCE = 0.5
 #: since that band tops out at 0.5, so on this scale it is close to a test for
 #: ``depth == 1``. The report's "target structure" section quantifies that.
 CLASSIFICATION_THRESHOLD = 0.7
+#: Scores are floats, so "attains the observed maximum" needs a tolerance.
+SCORE_TOL = 1e-12
 
 #: Columns this scorer writes outside the ``struct_`` prefix it also owns.
 #: :func:`archive_previous_columns` moves any of these already on an input aside.
@@ -484,6 +486,30 @@ def _target_structure(scored: pd.DataFrame, routes: pd.DataFrame) -> List[str]:
     lines.append("  decision the previous label's boundary encoded. Re-choose it on the")
     lines.append("  new scale: the band edges 1/D are the principled candidates (0.5 is")
     lines.append("  the D=1/D=2 divide, 0.3333 the D=2/D=3 divide).")
+
+    # 4. What the top of the solved range actually looks like. The ceiling is a
+    #    point mass, not a tail: S = 1 needs D = 1 *and* B = 1 exactly, so the
+    #    routes that reach it are the handful of perfectly balanced one-step
+    #    couplings rather than a smooth approach to the bound.
+    solved = routes["synthesizability"]
+    observed_max = float(solved.max())
+    at_max = int((solved >= observed_max - SCORE_TOL).sum())
+    below = solved[solved < observed_max - SCORE_TOL]
+    lines.append("")
+    lines.append("(d) the top of the solved range (the purchasable anchor aside)")
+    lines.append("")
+    lines.append(f"  observed maximum : {observed_max:.6f}, attained by {at_max} of "
+                 f"{len(solved)} solved routes")
+    if not below.empty:
+        lines.append(f"  next distinct S  : {float(below.max()):.6f}")
+    for cut in (0.9, CLASSIFICATION_THRESHOLD):
+        above = routes[solved > cut]
+        depths = sorted(int(d) for d in above["struct_depth"].unique())
+        lines.append(f"  S > {cut:<4.4g}        : {len(above):>6} routes, depths {depths}")
+    lines.append("")
+    lines.append("  The maximum is a point mass at a reachable bound, not an asymptote:")
+    lines.append("  S = 1 needs D = 1 and B = 1 exactly, so only perfectly balanced")
+    lines.append("  one-step couplings attain it.")
     return lines
 
 
