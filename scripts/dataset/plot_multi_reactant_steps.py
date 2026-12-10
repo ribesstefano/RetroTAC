@@ -94,7 +94,8 @@ def draw_step(
 
     Args:
         reaction: ``product => R1.R2.R3`` string.
-        row: 0-based CSV row the step first appears in, for the caption.
+        row: 1-based CSV row the step first appears in, for the caption; the
+            same numbering ``list_multi_reactant_steps.py`` writes.
         depth: Route-dict depth key the step sits under, for the caption.
         bond_length: Drawn bond length in pixels.
         scale: Multiplier on the figure size, to enlarge or shrink every panel.
@@ -225,9 +226,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     chosen = choose_steps(hits, args.n, args.seed, args.four_plus)
     print(f"{len(hits)} matching steps; drawing {len(chosen)} distinct reactions (seed {args.seed})")
     for row, depth, n_reactants, reaction in chosen:
-        fig = draw_step(reaction, row, depth, args.bond_length, args.scale)
-        paths = save_figure(fig, args.output_dir / f"step_row{row:05d}_d{depth}_{n_reactants}r", args.formats)
-        print(f"  row {row} depth {depth} ({n_reactants} reactants): {paths[0]}")
+        # +1: hits carry the 0-based positional row; every label the two scripts
+        # write is 1-based, so the figures and the CSV name the same molecule.
+        label_row = row + 1
+        fig = draw_step(reaction, label_row, depth, args.bond_length, args.scale)
+        stem = args.output_dir / f"step_row{label_row:05d}_d{depth}_{n_reactants}r"
+        paths = save_figure(fig, stem, args.formats)
+        print(f"  row {label_row} depth {depth} ({n_reactants} reactants): {paths[0]}")
 
 
 if __name__ == "__main__":
