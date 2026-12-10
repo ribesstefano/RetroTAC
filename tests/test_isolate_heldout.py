@@ -19,6 +19,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import pytest  # noqa: E402
+from rdkit import Chem  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "dataset" / "isolate_heldout.py"
 
@@ -156,3 +157,67 @@ def test_build_leak_groups_skips_absent_columns(ih):
     groups, summary = ih.build_leak_groups(df, ["no_such_col"], "generic")
     assert groups is None
     assert "not in the input CSV" in summary
+
+
+# ── Duplicate-SMILES removal ──────────────────────────────────────────────────
+#
+# The input carries the same PROTAC written more than one way, so the duplicates only
+# surface after canonicalization. These check the three properties the split depends on:
+# one row per molecule, the survivor drawn at random rather than taken as the first
+# occurrence, and the same seed giving the same choice.
+
+#: One molecule, three spellings (aromatic/Kekule, atom order), plus a distinct second.
+DUP_SPELLINGS = ["c1ccccc1O", "Oc1ccccc1", "OC1=CC=CC=C1"]
+OTHER_MOL = "CCN"
+
+
+def _dup_frame():
+    """Three spellings of phenol tagged 0/1/2, then one unrelated molecule."""
+    smiles = DUP_SPELLINGS + [OTHER_MOL]
+    df = pd.DataFrame({"smiles": smiles, "tag": [0, 1, 2, 3]})
+    df["_mol"] = [Chem.MolFromSmiles(s) for s in smiles]
+    return df
+
+
+def test_dedupe_keeps_one_row_per_canonical_smiles(ih):
+    deduped, summary = ih.drop_duplicate_smiles(_dup_frame(), "_mol", seed=42)
+    assert len(deduped) == 2
+    # The surviving phenol can be any of the three; the unrelated molecule must survive.
+    assert set(deduped["tag"]) & {0, 1, 2}
+    assert 3 in set(deduped["tag"])
+    assert "dropped 2 rows across 1 repeated SMILES" in summary
+    assert "largest group: 3 copies" in summary
+
+
+def test_dedupe_is_seed_reproducible_and_not_first_occurrence(ih):
+    df = _dup_frame()
+    first = ih.drop_duplicate_smiles(df, "_mol", seed=42)[0]["tag"].tolist()
+    assert ih.drop_duplicate_smiles(df, "_mol", seed=42)[0]["tag"].tolist() == first
+    # Over many seeds the survivor must vary across all three copies -- a keep="first"
+    # implementation would return tag 0 every time.
+    survivors = {
+        ih.drop_duplicate_smiles(df, "_mol", seed=s)[0]["tag"].iloc[0] for s in range(50)
+    }
+    assert survivors == {0, 1, 2}
+
+
+def test_dedupe_preserves_input_row_order(ih):
+    """Only the choice of survivor may depend on the seed, never the output row order."""
+    smiles = [OTHER_MOL, "c1ccccc1O", "CCCO", "Oc1ccccc1"]
+    df = pd.DataFrame({"smiles": smiles, "tag": [0, 1, 2, 3]})
+    df["_mol"] = [Chem.MolFromSmiles(s) for s in smiles]
+    for seed in range(10):
+        tags = ih.drop_duplicate_smiles(df, "_mol", seed=seed)[0]["tag"].tolist()
+        assert tags == sorted(tags)
+        # Both unique molecules survive; exactly one of the two phenol copies does.
+        assert {0, 2}.issubset(tags)
+        assert len(set(tags) & {1, 3}) == 1
+
+
+def test_dedupe_no_duplicates_is_a_no_op(ih):
+    smiles = [OTHER_MOL, "CCCO", "c1ccccc1O"]
+    df = pd.DataFrame({"smiles": smiles, "tag": [0, 1, 2]})
+    df["_mol"] = [Chem.MolFromSmiles(s) for s in smiles]
+    deduped, summary = ih.drop_duplicate_smiles(df, "_mol", seed=42)
+    assert deduped["tag"].tolist() == [0, 1, 2]
+    assert "dropped 0 rows across 0 repeated SMILES." in summary

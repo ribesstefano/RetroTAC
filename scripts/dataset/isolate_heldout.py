@@ -50,6 +50,20 @@ a small closed set) and make any balanced split impossible; the knob is there
 via --leak-cols, but check the printed group-size table before using it.
 Pass --no-leak-constraint to reproduce the old, unconstrained behaviour.
 
+Duplicate SMILES
+----------------
+The input is a set of PROTAC SMILES with their routes, and the same molecule can
+appear more than once -- written differently in the source data, so the duplicates
+only become visible once every SMILES is canonicalized. They must go before the
+split, not after: two copies of one molecule are at Tanimoto distance 0, so they
+always share a Butina cluster, but they also inflate the row count that
+--heldout-pct is computed from and double-weight that molecule's label in
+training. One row per canonical SMILES is kept, drawn uniformly at random with
+--seed, because the duplicates are not interchangeable -- they carry different
+routes, hence different scores, and keeping the first occurrence would inherit
+whatever order the upstream pipeline happened to write. Pass --no-dedupe to keep
+every row.
+
 Also reports whether the target column's distribution is similar between
 the two resulting sets (descriptive stats + a two-sample statistical test),
 how much component leakage the achieved split carries (per component column,
@@ -90,6 +104,8 @@ Arguments:
                           (default: generic).
     --no-leak-constraint  Disable the leak-group constraint entirely and select
                           on whole-molecule diversity alone (the old behaviour).
+    --no-dedupe           Keep every input row, including repeated canonical
+                          SMILES (the old behaviour).
     --group-overshoot-slack
                           When filling whole groups up to --heldout-pct, skip a
                           group that would overshoot the target by more than
@@ -100,8 +116,8 @@ Arguments:
                           (default: "routes_train_val.csv").
     --test-filename       Filename for the held-out split
                           (default: "routes_test.csv").
-    --seed                Random seed for the picker/cluster-order and
-                          figure sampling (default: 42).
+    --seed                Random seed for the duplicate-SMILES draw, the
+                          picker/cluster-order and figure sampling (default: 42).
     --make-figures        If set, also render up to --n-figure-mols example
                           molecules from each set as grid images, plus an
                           overlapping train_val-vs-test target distribution
@@ -334,6 +350,49 @@ def build_leak_groups(df: pd.DataFrame, leak_cols: List[str], mode: str) -> Tupl
     return labels, "\n".join(lines)
 
 
+def drop_duplicate_smiles(df: pd.DataFrame, mol_col: str, seed: int) -> Tuple[pd.DataFrame, str]:
+    """Keep one randomly chosen row per canonical SMILES.
+
+    The key is ``Chem.MolToSmiles`` of the already-parsed Mol, i.e. plain RDKit
+    canonicalization -- deliberately *not* ``std_smiles``, whose largest-fragment and
+    neutralization steps would also merge salt and charge variants. Those are different
+    molecules with different routes, so collapsing them would discard real rows rather
+    than redundant ones.
+
+    The survivor of each duplicate set is drawn uniformly at random rather than taken
+    as the first occurrence: the copies carry different routes and therefore different
+    labels, so "first" would silently defer to the upstream pipeline's row order. The
+    draw is seeded, so the choice is reproducible.
+
+    Args:
+        df: Input DataFrame, indexed 0..n-1, with every SMILES already parsed.
+        mol_col: Column holding the parsed RDKit Mols (no None entries).
+        seed: Random seed for the survivor draw.
+
+    Returns:
+        ``(deduped, summary)``: the DataFrame with duplicate canonical SMILES removed,
+        re-indexed 0..m-1 and in the input's row order, plus a human-readable summary of
+        how many rows and how many distinct molecules were involved.
+    """
+    keys = pd.Series([Chem.MolToSmiles(mol) for mol in df[mol_col]], index=df.index)
+    # Random permutation first, then keep the first of each key: that makes "first" a
+    # uniform draw among the copies, with no need to group and sample per key.
+    order = np.random.default_rng(seed).permutation(len(df))
+    survivors = keys.iloc[order].drop_duplicates(keep="first").index
+    # Restore the input's row order, so only the choice of survivor depends on the seed.
+    deduped = df.loc[sorted(survivors)].reset_index(drop=True)
+
+    n_dropped = len(df) - len(deduped)
+    counts = keys.value_counts()
+    n_repeated = int((counts > 1).sum())
+    summary = (
+        f"Deduplicating on canonical SMILES (seed={seed}): {len(df)} rows -> {len(deduped)} unique "
+        f"molecules; dropped {n_dropped} rows across {n_repeated} repeated SMILES"
+        + (f" (largest group: {int(counts.max())} copies)." if n_repeated else ".")
+    )
+    return deduped, summary
+
+
 def evaluate_clusters(
     X: np.ndarray, clusters: np.ndarray, dist_matrix: Optional[np.ndarray] = None
 ) -> Dict[str, float]:
@@ -491,6 +550,11 @@ def parse_args() -> argparse.Namespace:
         help="Select on whole-molecule diversity alone, ignoring --leak-cols (old behaviour).",
     )
     p.add_argument(
+        "--no-dedupe",
+        action="store_true",
+        help="Keep every input row, including repeated canonical SMILES (old behaviour).",
+    )
+    p.add_argument(
         "--group-overshoot-slack",
         type=float,
         default=0.1,
@@ -503,7 +567,10 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--test-filename", type=str, default="routes_test.csv", help="Held-out split filename.")
     p.add_argument(
-        "--seed", type=int, default=42, help="Random seed for the picker/cluster-order and figure sampling."
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for the duplicate-SMILES draw, the picker/cluster-order and figure sampling.",
     )
     p.add_argument(
         "--make-figures",
@@ -1161,6 +1228,14 @@ def main() -> None:
         print(f"Dropping {n_invalid} rows with unparseable SMILES")
         df = df[df["_mol"].notna()].reset_index(drop=True)
 
+    # Before fingerprinting and before the row count --heldout-pct is taken from: duplicate
+    # molecules would otherwise inflate the target and double-weight their label.
+    if args.no_dedupe:
+        dedupe_summary = "Deduplication disabled (--no-dedupe); duplicate SMILES kept."
+    else:
+        df, dedupe_summary = drop_duplicate_smiles(df, "_mol", args.seed)
+    print(dedupe_summary)
+
     # Drives every selection method below, each consuming it differently.
     df["_fp"] = papply(df["_mol"], morgan_fp, desc="Computing Morgan fingerprints")
 
@@ -1240,6 +1315,7 @@ def main() -> None:
         + (f" (cutoff={args.butina_cutoff})" if args.method == "butina" else "")
         + (f" (chosen cutoff={chosen_cutoff})" if chosen_cutoff is not None else "")
         + f", seed={args.seed}, target held-out={args.heldout_pct}%\n"
+        f"{dedupe_summary}\n"
         f"Leak constraint: "
         + (f"{enforced_mode} scaffold of {', '.join(leak_cols)}" if enforced_mode else "none")
         + f"\nSizes: train_val={len(train_val_df)}, test={len(test_df)} "
