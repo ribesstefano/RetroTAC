@@ -45,14 +45,19 @@ marks both the best case (nothing to synthesise) and the worst (no route found).
 ===========================  ==================  =========================
 ``resolved`` / route         tier                score
 ===========================  ==================  =========================
-True, route empty            ``purchasable``     ``PURCHASABLE_SCORE`` (2.0)
+True, route empty            ``purchasable``     ``PURCHASABLE_SCORE`` (1.0)
 True, route non-empty        ``solved``          ``S(D, B)``, in (0, 1]
 False, route empty           ``unsolved``        ``UNRESOLVED_SCORE`` (0.0)
 False, route non-empty       ``partial``         ``UNRESOLVED_SCORE`` (0.0)
 ===========================  ==================  =========================
 
-So the score is not confined to [0, 1]: purchasable sits above every attainable
-route score and unresolved below it, making the three groups strictly ordered.
+So the whole scale is [0, 1]: purchasable sits at its top and unresolved at its
+bottom, with every solved route in between. The two anchors are *inclusive*
+bounds, not strict ones -- a perfectly balanced one-step route attains
+``S(1, 1) = 1`` and so ties the purchasable anchor, which is deliberate: a
+molecule that needs one balanced coupling and one that needs no synthesis at all
+are both as easy as this scale can express. Nothing can outscore either, and
+only an unresolved route scores 0, since ``S > 0`` for every route.
 
 Usage
 -----
@@ -96,8 +101,10 @@ try:  # RDKit is required at scoring time, not at import time.
 except ImportError:  # pragma: no cover - exercised only in RDKit-less envs
     Chem = None
 
-#: Score for a molecule that needs no synthesis (resolved, empty route).
-PURCHASABLE_SCORE = 2.0
+#: Score for a molecule that needs no synthesis (resolved, empty route). Equal to
+#: the ceiling of the solved range, ``S(1, 1) = 1``, so it is an inclusive upper
+#: bound: a perfectly balanced one-step route ties it rather than falling below.
+PURCHASABLE_SCORE = 1.0
 #: Score for a molecule whose route search did not resolve.
 UNRESOLVED_SCORE = 0.0
 #: Balance used when a route has no step joining 2+ fragments, so no ratio exists.
@@ -505,7 +512,9 @@ def _target_structure(scored: pd.DataFrame, routes: pd.DataFrame) -> List[str]:
         f"tops out at {1 / 2:.1f} and every deeper band is lower."
     )
     lines.append(f"  So on this scale \"above {CLASSIFICATION_THRESHOLD}\" is close to a test for")
-    lines.append("  depth == 1 (plus the purchasable anchor at 2.0), which is not the")
+    lines.append(
+        f"  depth == 1 (plus the purchasable anchor at {PURCHASABLE_SCORE}), which is not the"
+    )
     lines.append("  decision the previous label's boundary encoded. Re-choose it on the")
     lines.append("  new scale: the band edges 1/D are the principled candidates (0.5 is")
     lines.append("  the D=1/D=2 divide, 0.3333 the D=2/D=3 divide).")

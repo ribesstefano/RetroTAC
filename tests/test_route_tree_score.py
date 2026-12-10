@@ -299,10 +299,13 @@ def test_solved_route_with_no_coupling_falls_back_to_the_neutral_balance(
     )
 
 
-def test_anchors_bracket_every_attainable_route_score():
-    # 1.0 is the ceiling of the solved range, so the three groups are ordered.
+def test_anchors_bound_every_attainable_route_score():
+    # The anchors are inclusive bounds on the solved range: no route can score
+    # below the unresolved anchor or above the purchasable one, and the ceiling
+    # S(1, 1) = 1 ties the purchasable anchor rather than falling below it.
     assert rts.UNRESOLVED_SCORE < rts.route_score(1, 0.0)
-    assert rts.route_score(1, 1.0) < rts.PURCHASABLE_SCORE
+    assert rts.route_score(1, 1.0) == pytest.approx(rts.PURCHASABLE_SCORE)
+    assert rts.route_score(1, 1.0) <= rts.PURCHASABLE_SCORE
 
 
 def test_unparseable_route_cell_scores_as_unsolved():
