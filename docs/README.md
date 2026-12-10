@@ -98,6 +98,18 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/scoring.sif \
         --smiles-col molecule
 ```
 
+Analyze the distribution of the scores:
+
+```bash
+# the balance analysis (~20 s over both splits)
+.venv/bin/python scripts/score_analysis/balance_examples.py --variants
+
+# the scorer's report, carrying the ceiling statistics
+.venv/bin/python retro_scores/route_scores/route_tree_score.py \
+    --input data/sets/routes_train_val.csv data/sets/routes_test.csv \
+    --output-dir outputs/route_score_analysis --report
+```
+
 ### Remove Duplicates
 
 Collapse repeated SMILES down to their highest-scoring route, over the scored routes and both splits. Each call writes a `*_deduped.csv` beside its input.
