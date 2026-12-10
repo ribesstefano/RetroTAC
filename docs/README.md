@@ -112,7 +112,9 @@ Analyze the distribution of the scores:
 
 ### Remove Duplicates
 
-Collapse repeated SMILES down to their highest-scoring route, over the scored routes and both splits. Each call writes a `*_deduped.csv` beside its input.
+Collapse repeated molecules down to one row each, over the scored routes and both splits. Each call writes a `*_deduped.csv` beside its input.
+
+Duplicates are keyed on **canonical SMILES**, so a molecule written two ways still counts as one, and the surviving copy is drawn **uniformly at random** with `--seed` (default 42). The random draw is the unbiased choice: keeping the best of N independent searches makes a molecule's label a function of how many times it happened to be searched, so heavily-rerun molecules drift upward and the label stops being comparable across the dataset. Pass `--strategy best` for the original rule (resolved route first, then highest `--target-col`) when reproducing a pre-2026-12-10 run. Either way the script prints both rules' target means, so the size of the bias is on the record.
 
 ```bash
 apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
@@ -133,7 +135,7 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/training.sif \
 
 ### Add Component Splits
 
-Attach each PROTAC's warhead, linker, and E3 components from the PROTAC-Splitter output, producing `data/routes/routes_scored_with_components.csv`. Those component columns are what the $\eta^2$ leakage analysis below groups on.
+Attach each PROTAC's warhead, linker, and E3 components from the PROTAC-Splitter output, producing `data/routes/routes_scored_with_components.csv`. Those component columns are what the $\eta^2$ leakage analysis below groups on, and what the held-out split's leak groups are built from.
 
 ```bash
 apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/scoring.sif \
@@ -142,17 +144,33 @@ apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/scoring.sif \
   --output data/routes/routes_scored_with_components.csv
 ```
 
+`data/routes/routes_scored_with_components_chemprop.csv` — the component assignment the current split is built from — is **not** reproduced by that command. It is a hybrid: ~3,000 molecules come from the PROTAC-Splitter ChemProp classifier (`/Users/ribes/phd/PROTAC-Splitter/outputs/predictions_chemprop.csv`), the rest from `tack_smiles_split.csv` and at least one further source. Its provenance is not recorded anywhere in this repo.
+
+So when only the *choice of route per molecule* changes and the molecule set does not — as after a re-deduplication — inherit that assignment rather than re-deriving it, which keeps the leak groups, and hence the split, comparable:
+
+```bash
+apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/scoring.sif \
+  python scripts/dataset/add_component_splits.py \
+  data/routes/routes_scored_deduped.csv \
+  data/routes/routes_scored_with_components_chemprop.csv \
+  --split-smiles-col smiles \
+  --component-cols wh_smiles linker_smiles e3_smiles \
+  --output data/routes/routes_scored_deduped_with_components.csv
+```
+
 ### Isolate Held-Out Set
 
 Cluster the dataset by Butina similarity and split off a held-out test set at the adaptive cutoff. Writes `routes_train_val.csv`, `routes_test.csv`, `adaptive_cluster_metrics.csv`, and a split report into `data/sets/`, alongside example-molecule figures.
 
 ```bash
 apptainer exec $(bash apptainer/bind_live_repo.sh) apptainer/scoring.sif \
-  python scripts/dataset/isolate_heldout.py data/routes/routes_scored_with_components.csv \
+  python scripts/dataset/isolate_heldout.py data/routes/routes_scored_deduped_with_components.csv \
   --method adaptive \
   --output-dir data/sets/ \
   --make-figures --n-figure-mols 20
 ```
+
+This step also drops duplicate canonical SMILES itself, with the same seeded random draw, as a guard — nothing else between here and the split checks. On an input already through `dedupe_routes.py` it reports dropping 0 rows; the line goes into `heldout_split_report.txt` either way. `--no-dedupe` turns it off.
 
 ### Check Scaffold Leakage
 

@@ -20,6 +20,23 @@ whose `default_pred_n0` doesn't decompose into exactly one fragment of each
 type, gets NaN in all three new columns (not dropped) and is counted in a
 warning printed at the end.
 
+Copying ready-made component columns (--component-cols)
+-------------------------------------------------------
+With --component-cols the split CSV is expected to carry the three component
+SMILES in separate columns already, and they are copied across the SMILES join
+verbatim instead of being decomposed out of --pred-col. Two cases need it: the
+ChemProp attachment-bond classifier writes `smiles,warhead,linker,e3` rather
+than a dot-joined prediction, and a component assignment can be inherited from
+an earlier run's output.
+
+The latter is what keeps a re-deduplicated dataset's split comparable. The
+component columns are a function of the molecule alone, so when the molecule
+set is unchanged and only the choice of route per molecule has moved, copying
+the previous run's columns reproduces the leak groups *exactly* -- whereas
+re-deriving them from a split CSV risks a different assignment for some
+molecules, which would move the held-out split for reasons unrelated to the
+change under test.
+
 Usage
 -----
     python scripts/dataset/add_component_splits.py \\
@@ -27,15 +44,28 @@ Usage
         --target-smiles-col smiles --split-smiles-col SMILES \\
         --output data/routes/routes_scored_with_components.csv
 
+    # inheriting an earlier run's component assignment
+    python scripts/dataset/add_component_splits.py \\
+        data/routes/routes_scored_deduped.csv \\
+        data/routes/routes_scored_with_components_chemprop.csv \\
+        --split-smiles-col smiles \\
+        --component-cols wh_smiles linker_smiles e3_smiles \\
+        --output data/routes/routes_scored_deduped_with_components.csv
+
 Arguments:
     target_csv           Target CSV to add e3_smiles/linker_smiles/wh_smiles to.
-    split_csv             PROTAC-Splitter output CSV holding `--pred-col`.
+    split_csv             PROTAC-Splitter output CSV holding `--pred-col`, or
+                          the three `--component-cols`.
     --target-smiles-col   Whole-molecule SMILES column name in target_csv
                           (default: "smiles").
     --split-smiles-col    Whole-molecule SMILES column name in split_csv
                           (default: "SMILES").
     --pred-col            Dot-separated, dummy-atom-tagged fragment column in
-                          split_csv (default: "default_pred_n0").
+                          split_csv (default: "default_pred_n0"). Ignored when
+                          --component-cols is given.
+    --component-cols      Three column names in split_csv holding the warhead,
+                          linker and E3 SMILES directly, in that order; copied
+                          instead of decomposing --pred-col.
     --output              Output CSV path (default: "<target_csv stem>_with_components.csv"
                           next to target_csv).
 """
@@ -69,6 +99,15 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="default_pred_n0",
         help="Dot-separated, dummy-atom-tagged fragment column in split_csv.",
+    )
+    p.add_argument(
+        "--component-cols",
+        type=str,
+        nargs=3,
+        default=None,
+        metavar=("WH", "LINKER", "E3"),
+        help="Three split_csv columns holding the warhead, linker and E3 SMILES directly, in "
+        "that order; copied instead of decomposing --pred-col.",
     )
     p.add_argument(
         "--output",
@@ -118,15 +157,22 @@ def add_component_splits(
     target_smiles_col: str,
     split_smiles_col: str,
     pred_col: str,
+    component_cols: Optional[Tuple[str, str, str]] = None,
 ) -> pd.DataFrame:
     """Append e3_smiles/linker_smiles/wh_smiles columns to a copy of target_df.
 
     Args:
         target_df: Target DataFrame to extend.
-        split_df: PROTAC-Splitter output DataFrame holding `pred_col`.
+        split_df: PROTAC-Splitter output DataFrame holding `pred_col`, or the three
+            `component_cols`.
         target_smiles_col: Whole-molecule SMILES column name in target_df.
         split_smiles_col: Whole-molecule SMILES column name in split_df.
-        pred_col: Dot-separated fragment-prediction column name in split_df.
+        pred_col: Dot-separated fragment-prediction column name in split_df. Ignored
+            when *component_cols* is given.
+        component_cols: Optional ``(wh, linker, e3)`` split_df column names holding the
+            component SMILES directly; copied verbatim instead of decomposing *pred_col*.
+            A row missing any of the three is treated as having no usable split, exactly
+            as a non-decomposing prediction is.
 
     Returns:
         Copy of target_df with e3_smiles, linker_smiles, wh_smiles columns
@@ -139,9 +185,20 @@ def add_component_splits(
         print(f"Warning: {dup.sum()} duplicate '{split_smiles_col}' values in split_csv; keeping the first of each.")
         split_df = split_df[~dup]
 
-    fragments: Dict[str, Optional[Tuple[str, str, str]]] = {
-        smi: classify_fragments(pred) for smi, pred in zip(split_df[split_smiles_col], split_df[pred_col])
-    }
+    fragments: Dict[str, Optional[Tuple[str, str, str]]] = {}
+    if component_cols is None:
+        for smi, pred in zip(split_df[split_smiles_col], split_df[pred_col]):
+            fragments[smi] = classify_fragments(pred)
+    else:
+        wh_name, linker_name, e3_name = component_cols
+        triples = zip(
+            split_df[split_smiles_col], split_df[wh_name], split_df[linker_name], split_df[e3_name]
+        )
+        for smi, wh, linker, e3 in triples:
+            # A partial triple is unusable: downstream code keys leak groups off all three,
+            # so half a split would quietly behave like a missing one anyway.
+            complete = all(isinstance(v, str) and v for v in (wh, linker, e3))
+            fragments[smi] = (wh, linker, e3) if complete else None
 
     wh_col, linker_col, e3_col = [], [], []
     n_unmatched, n_bad_split = 0, 0
@@ -166,10 +223,12 @@ def add_component_splits(
     if n_unmatched:
         print(f"Warning: {n_unmatched}/{len(target_df)} target rows had no matching SMILES in split_csv.")
     if n_bad_split:
-        print(
-            f"Warning: {n_bad_split}/{len(target_df)} matched rows had a '{pred_col}' that didn't decompose "
-            "into exactly one warhead/linker/E3 fragment."
+        reason = (
+            f"had a '{pred_col}' that didn't decompose into exactly one warhead/linker/E3 fragment"
+            if component_cols is None
+            else f"were missing at least one of {list(component_cols)}"
         )
+        print(f"Warning: {n_bad_split}/{len(target_df)} matched rows {reason}.")
 
     out_df = target_df.copy()
     out_df["e3_smiles"] = e3_col
@@ -189,13 +248,23 @@ def main() -> None:
     ):
         if col not in df.columns:
             raise ValueError(f"Column '{col}' not found in {path}. Available: {df.columns.tolist()}")
-    if args.pred_col not in split_df.columns:
-        raise ValueError(f"Column '{args.pred_col}' not found in {args.split_csv}. Available: {split_df.columns.tolist()}")
+    # Only the mode actually in use needs its column(s) present.
+    required = [args.pred_col] if args.component_cols is None else list(args.component_cols)
+    for col in required:
+        if col not in split_df.columns:
+            raise ValueError(f"Column '{col}' not found in {args.split_csv}. Available: {split_df.columns.tolist()}")
 
     print(f"Loaded {len(target_df)} rows from {args.target_csv}, {len(split_df)} rows from {args.split_csv}")
+    if args.component_cols is not None:
+        print(f"Copying ready-made component columns {list(args.component_cols)} across the SMILES join.")
 
     out_df = add_component_splits(
-        target_df, split_df, args.target_smiles_col, args.split_smiles_col, args.pred_col
+        target_df,
+        split_df,
+        args.target_smiles_col,
+        args.split_smiles_col,
+        args.pred_col,
+        tuple(args.component_cols) if args.component_cols else None,
     )
 
     output_path = (
