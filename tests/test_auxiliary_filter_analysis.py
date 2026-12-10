@@ -10,7 +10,10 @@ and the scorer itself by ``test_route_tree_score.py``.
   their own and together, including the boundary of the relative cut (a
   reactant is removed **strictly below** the fraction, so a reactant at exactly
   10% of the product survives);
-* :func:`recompute_route`: that removal is reactant-level, that it leaves depth
+* :func:`recompute_route`: that with no filter it reproduces the **pairwise**
+  balance the script still aggregates (which, since the scorer moved to one
+  largest-vs-summed-rest ratio per step, is no longer the shipped ``B`` on steps
+  with 3+ reactants), that removal is reactant-level, that it leaves depth
   alone, that a 2-reactant step losing one reactant stops contributing a ratio
   at all, and the arity-collapse counters section 3 of the report is built from;
 * :func:`measure`: the invariant the report's band section rests on -- because
@@ -202,26 +205,35 @@ def test_filter_step_removes_by_either_mechanism(counts: None) -> None:
 # ---------------------------------------------------------------------------
 # Re-scoring one route
 # ---------------------------------------------------------------------------
-def test_recompute_route_reproduces_the_shipped_values(
+def test_recompute_route_with_no_filter_matches_the_pairwise_balance(
     record: Dict[str, Any]
 ) -> None:
-    """With no filter, the route scores exactly as the scorer scored it."""
+    """With no filter, the route scores as the *pairwise* aggregation says.
+
+    ``T => BIG.AUX`` gives 5/60; ``BIG => HALF_A.HALF_B.AUX`` gives 30/30, 5/30
+    and 5/30. This script pools those four ratios. That was the shipped ``B``
+    until the scorer moved to one largest-vs-summed-rest ratio per step, so on
+    the 3-reactant step the two now differ -- see
+    :func:`test_shipped_balance_differs_on_the_three_reactant_step`.
+    """
     result = afa.recompute_route(record)
-    assert result["balance"] == pytest.approx(record["balance"])
-    assert result["score"] == pytest.approx(record["score"])
+    expected = statistics.harmonic_mean([5 / 60, 1.0, 5 / 30, 5 / 30])
+    assert result["balance"] == pytest.approx(expected)
+    assert result["score"] == pytest.approx(be.route_score(2, expected))
     assert result["n_removed"] == 0
     assert result["steps_touched"] == 0
 
 
-def test_shipped_balance_is_dominated_by_the_auxiliary(
+def test_shipped_balance_differs_on_the_three_reactant_step(
     record: Dict[str, Any]
 ) -> None:
-    """The baseline this is measured against: four ratios, three of them tiny.
+    """The scorer's own baseline: one ratio per step, largest vs summed rest.
 
-    ``T => BIG.AUX`` gives 5/60; ``BIG => HALF_A.HALF_B.AUX`` gives 30/30,
-    5/30 and 5/30. The harmonic mean of those four is what ships.
+    ``T => BIG.AUX`` is still 5/60, but ``BIG => HALF_A.HALF_B.AUX`` is now
+    30 against 30 + 5, a single ratio of 30/35 instead of three pooled ones.
+    Both definitions leave the auxiliary dominating through the reagent step.
     """
-    expected = statistics.harmonic_mean([5 / 60, 1.0, 5 / 30, 5 / 30])
+    expected = statistics.harmonic_mean([5 / 60, 30 / 35])
     assert record["balance"] == pytest.approx(expected)
     assert record["depth"] == 2
 

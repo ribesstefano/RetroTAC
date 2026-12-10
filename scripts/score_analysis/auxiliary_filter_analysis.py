@@ -13,6 +13,17 @@ pair of reactants of every step holding 2+ reactants. Any molecule that reaches
 a step's reactant list therefore enters ``B``, and a harmonic mean is dominated
 by its smallest term.
 
+.. note::
+
+   **Pairwise definition, superseded on 3+ reactant steps.** This script pools
+   one ratio per *pair* of reactants, which is what the scorer did when the
+   analysis was written. The scorer now takes one ratio per step -- its largest
+   reactant against the summed heavy atoms of all the others -- so the two agree
+   on bimolecular steps (the vast majority) and differ wherever a step joins
+   three or more fragments. The sweeps and conclusions below are kept as the
+   record of that analysis; re-derive any number that depends on a high-arity
+   step before quoting it against the current label.
+
 Why some of those molecules should not be there
 -----------------------------------------------
 The planner resolves routes with AiZynthFinder's USPTO template library. Some

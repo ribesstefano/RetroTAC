@@ -14,10 +14,13 @@ Score
     Route depth: the longest linear sequence, counted in reactions, along the
     critical path from the target down to a building block. Minimum 1.
 ``B``
-    Fragment balance in [0, 1]: the harmonic mean of the min/max heavy-atom
-    ratios taken over every pair of reactants of every step that joins two or
-    more fragments. 1 means every coupling joins fragments of equal size; values
-    near 0 mean a small fragment was added to a much larger one. The harmonic
+    Fragment balance in [0, 1]: the harmonic mean, over every step that joins two
+    or more fragments, of that step's largest reactant against the summed size of
+    all its other reactants, as ``min/max`` of the two heavy-atom counts. 1 means
+    every coupling joins a fragment to an equally large counterpart; values near 0
+    mean a small fragment was added to a much larger one. A step with three or
+    more reactants is read as "one fragment plus everything else" and contributes
+    a single ratio, so arity does not change how much a step weighs. The harmonic
     mean is dominated by the smallest ratio, so one very lopsided coupling pulls
     ``B`` down even when the rest of the route is balanced.
 
@@ -79,7 +82,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import itertools
 import statistics
 from functools import lru_cache
 from pathlib import Path
@@ -118,7 +120,7 @@ COMPONENT_COLUMNS = (
     "n_BB",
     "depth",
     "balance",
-    "balance_pairs",
+    "balance_ratios",
     "balance_fallback",
     "n_couplings",
     "coupling_fraction",
@@ -228,22 +230,43 @@ def route_depth(tree: Dict[str, Any]) -> int:
 def fragment_balance(tree: Dict[str, Any]) -> Tuple[Optional[float], int]:
     """Fragment balance ``B`` and the number of ratios behind it.
 
-    Collects ``min/max`` heavy-atom ratios over every pair of reactants of every
-    step with 2+ reactants, then takes their harmonic mean. Unimolecular steps
-    contribute nothing and are not counted in the mean. Returns ``(None, 0)``
-    when no ratio could be formed, so the caller can apply
+    Each step that joins 2+ fragments contributes exactly **one** ratio: its
+    largest reactant against the *combined* size of all the others, in heavy
+    atoms. Writing ``L`` for the largest count and ``R`` for the sum of the rest,
+    the ratio is ``min(L, R) / max(L, R)``, which is in ``(0, 1]`` whichever side
+    is bigger -- and ``R`` genuinely can exceed ``L``, e.g. three 30-atom
+    reactants give ``L = 30``, ``R = 60`` and a ratio of 0.5. On a two-reactant
+    step this is exactly the old ``min/max`` of the pair, so bimolecular steps
+    (the vast majority) are unchanged; what changes is that a step with three or
+    more reactants is now read as "one fragment plus everything else" and gets a
+    single vote in the mean rather than one per pair.
+
+    The route's ``B`` is the harmonic mean of those per-step ratios, so one very
+    lopsided coupling still pulls it down. Unimolecular steps contribute nothing
+    and are not counted. A reactant RDKit cannot parse counts 0 heavy atoms and
+    so adds nothing to ``R``; a step is skipped entirely when either side comes
+    out at 0, since no meaningful ratio exists. Returns ``(None, 0)`` when no
+    ratio could be formed at all, so the caller can apply
     :data:`NEUTRAL_BALANCE` and record that it did.
+
+    Args:
+        tree: a route tree from :func:`parse_route`.
+
+    Returns:
+        ``(B, n_ratios)`` with one ratio per contributing step, or ``(None, 0)``.
     """
     ratios: List[float] = []
     for _product, reactants in tree["steps"]:
         if len(reactants) < 2:
             continue
-        counts = [heavy_atoms(smiles) for smiles in reactants]
-        ratios.extend(
-            min(a, b) / max(a, b)
-            for a, b in itertools.combinations(counts, 2)
-            if min(a, b) > 0
-        )
+        # Largest fragment vs the summed rest: the step's "one piece plus
+        # everything else" view, taken min/max so the ratio stays in (0, 1]
+        # even when the combined small fragments outweigh the largest one.
+        counts = sorted((heavy_atoms(smiles) for smiles in reactants), reverse=True)
+        largest, rest = counts[0], sum(counts[1:])
+        if largest <= 0 or rest <= 0:
+            continue
+        ratios.append(min(largest, rest) / max(largest, rest))
     if not ratios:
         return None, 0
     return statistics.harmonic_mean(ratios), len(ratios)
@@ -281,7 +304,7 @@ def score_route(
         return _result("unsolved", "route could not be parsed", UNRESOLVED_SCORE)
 
     depth = route_depth(tree)
-    balance, n_pairs = fragment_balance(tree)
+    balance, n_ratios = fragment_balance(tree)
     fallback = balance is None
     if fallback:
         balance = NEUTRAL_BALANCE
@@ -296,7 +319,7 @@ def score_route(
         n_BB=len(tree["leaves"]),
         depth=depth,
         balance=balance,
-        balance_pairs=n_pairs,
+        balance_ratios=n_ratios,
         balance_fallback=fallback,
         n_couplings=couplings,
         coupling_fraction=couplings / n_steps,
@@ -585,7 +608,7 @@ def build_report(scored: pd.DataFrame) -> str:
             f"\nbalance fallback (no step with 2+ reactants): {n_fallback} "
             f"({100 * n_fallback / len(routes):.2f}% of scored routes)"
         )
-        lines.append(_describe(routes["struct_balance_pairs"], "reactant pairs behind B"))
+        lines.append(_describe(routes["struct_balance_ratios"], "coupling steps behind B"))
 
     lines.append(
         f"\ndata-quality flags: cyclic routes with no root="

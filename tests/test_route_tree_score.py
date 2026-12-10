@@ -5,7 +5,8 @@ the label the models are trained on:
 
 * :func:`parse_route` recovers the target, steps and leaves of a branched route;
 * :func:`route_depth` is the longest linear sequence, not the step count;
-* :func:`fragment_balance` is the harmonic mean of the expected pairwise ratios,
+* :func:`fragment_balance` is the harmonic mean of one ratio per coupling step --
+  the step's largest reactant against the summed rest, clamped to ``(0, 1]`` --
   and ``None`` when no step joins two fragments;
 * :func:`route_score` satisfies ``S(1,1) = 1``, ``S(1,0) = 1/2``, ``S(2,1) = 1/2``;
 * the four tiers return the right tier and anchor score;
@@ -147,31 +148,41 @@ def test_route_depth_is_at_least_one_even_with_no_root():
 # ---------------------------------------------------------------------------
 # fragment_balance
 # ---------------------------------------------------------------------------
-def test_fragment_balance_is_the_harmonic_mean_of_the_pairwise_ratios(
+def test_fragment_balance_is_the_harmonic_mean_of_the_per_step_ratios(
     fake_heavy_atoms,
 ):
     tree = rts.parse_route(BRANCHED_ROUTE)
-    balance, n_pairs = rts.fragment_balance(tree)
-    # T => A.BB gives 30/60; A => B.C gives 20/40.
+    balance, n_ratios = rts.fragment_balance(tree)
+    # T => A.BB gives 30/60; A => B.C gives 20/40. Both steps are bimolecular,
+    # so "largest vs summed rest" is just the pair's min/max.
     expected = statistics.harmonic_mean([30 / 60, 20 / 40])
-    assert n_pairs == 2
+    assert n_ratios == 2
     assert balance == pytest.approx(expected)
 
 
-def test_fragment_balance_takes_every_pair_of_a_three_reactant_step(
+def test_fragment_balance_sums_the_smaller_reactants_of_a_three_reactant_step(
     fake_heavy_atoms,
 ):
     tree = rts.parse_route({1: [["T => A.B.C", ""]]})
-    balance, n_pairs = rts.fragment_balance(tree)
-    # (A,B) = 40/60, (A,C) = 20/60, (B,C) = 20/40 -- three ratios, not one.
-    expected = statistics.harmonic_mean([40 / 60, 20 / 60, 20 / 40])
-    assert n_pairs == 3
-    assert balance == pytest.approx(expected)
+    balance, n_ratios = rts.fragment_balance(tree)
+    # A = 60 against B + C = 60: one ratio for the step, not three.
+    assert n_ratios == 1
+    assert balance == pytest.approx(1.0)
+
+
+def test_fragment_balance_stays_at_most_one_when_the_rest_outweighs_the_largest(
+    fake_heavy_atoms,
+):
+    # Three 40-atom reactants: largest 40, summed rest 80, so the raw quotient
+    # would be 2. Taking min/max inverts it to 0.5 and keeps B in (0, 1].
+    balance, n_ratios = rts.fragment_balance(rts.parse_route({1: [["T => B.B.B", ""]]}))
+    assert n_ratios == 1
+    assert balance == pytest.approx(0.5)
 
 
 def test_fragment_balance_is_one_for_an_equal_split(fake_heavy_atoms):
-    balance, n_pairs = rts.fragment_balance(rts.parse_route({1: [["T => B.B", ""]]}))
-    assert n_pairs == 1
+    balance, n_ratios = rts.fragment_balance(rts.parse_route({1: [["T => B.B", ""]]}))
+    assert n_ratios == 1
     assert balance == pytest.approx(1.0)
 
 
@@ -179,9 +190,22 @@ def test_fragment_balance_is_none_for_a_unimolecular_only_route(fake_heavy_atoms
     assert rts.fragment_balance(rts.parse_route(UNIMOLECULAR_ROUTE)) == (None, 0)
 
 
-def test_fragment_balance_skips_pairs_with_a_zero_atom_side(monkeypatch):
+def test_fragment_balance_skips_a_step_with_a_zero_atom_side(monkeypatch):
     monkeypatch.setattr(rts, "heavy_atoms", {"T": 10, "A": 5, "B": 0}.__getitem__)
     assert rts.fragment_balance(rts.parse_route({1: [["T => A.B", ""]]})) == (None, 0)
+
+
+def test_fragment_balance_counts_an_unparseable_reactant_as_no_contribution(
+    monkeypatch,
+):
+    # C is unparseable (0 heavy atoms), so the summed rest is B alone and the
+    # step scores as if it were the bimolecular A + B.
+    monkeypatch.setattr(
+        rts, "heavy_atoms", {"T": 100, "A": 60, "B": 30, "C": 0}.__getitem__
+    )
+    balance, n_ratios = rts.fragment_balance(rts.parse_route({1: [["T => A.B.C", ""]]}))
+    assert n_ratios == 1
+    assert balance == pytest.approx(30 / 60)
 
 
 # ---------------------------------------------------------------------------

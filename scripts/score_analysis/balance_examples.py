@@ -14,6 +14,17 @@ dominated by its smallest term, so a single step that adds a reagent -- water,
 ~0.9 to ~0.03. Whether that is signal or an artefact is the question this
 script answers:
 
+.. note::
+
+   **Pairwise definition, superseded on 3+ reactant steps.** This script pools
+   one ratio per *pair* of reactants, which is what the scorer did when the
+   analysis was written. The scorer now takes one ratio per step -- its largest
+   reactant against the summed heavy atoms of all the others -- so the two agree
+   on bimolecular steps (the vast majority) and differ wherever a step joins
+   three or more fragments. The sweeps and conclusions below are kept as the
+   record of that analysis; re-derive any number that depends on a high-arity
+   step before quoting it against the current label.
+
 1. **What are the small fragments?** A taxonomy of every sub-``--small-max-ha``
    reactant appearing in a coupling step: exact SMILES, heavy-atom count,
    occurrences, how many steps hold it, share of all small occurrences, and
